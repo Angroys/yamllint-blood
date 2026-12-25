@@ -1,0 +1,7 @@
+Package {
+    name: "yamllint"
+    version: "0.2.0"
+    entry: "yamllint.main"
+    caps: [.Env, .Fs, .Stdio, .Tty]
+    ffi: Ffi { symbols: ["setlocale", "wcscoll"] }
+}

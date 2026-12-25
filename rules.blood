@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The rules follow yamllint, Copyright (C) 2016 Adrien Vergé and contributors.
+
+/// The rules that look at tokens, except indentation and quoted strings.
+namespace yamllint
+
+pub struct Problem {
+    pub line: u64
+    pub col: u64
+    pub rule: RuleId
+    pub warning: bool
+    pub text: str
+}
+
+@derive(Copy)
+priv struct AnchorSeen {
+    token: u64
+    line: u64
+    col: u64
+    used: bool = false
+}
+
+@derive(Copy)
+priv struct KeySeen { hash: u64, token: u64 }
+
+/// Keys of one open mapping. Sequences are kept too, to match closing brackets.
+priv struct Keys {
+    mapping: bool
+    seen: Vec<KeySeen> = []
+    /// Hashes of `seen`, once there are many.
+    hashes: Set<u64> = Set.new()
+    /// The token of the greatest key, for key-ordering.
+    greatest: Option<u64> = Option.None
+    /// The keys in order, if a locale sorts them.
+    texts: Vec<Vec<u32>> = []
+}
+
+/// What the rules remember while one file is read.
+priv struct Run {
+    rule: RuleId = RuleId.Syntax
+    warning: bool = false
+    /// Whether a locale sorts keys.
+    has_locale: bool = false
+    /// The Python error that a wrong setting leads to. It ends the run.
+    crash: Option<str> = Option.None
+    /// Problems of the current line, held until its comments are known.
+    held: Vec<Problem> = []
+    anchors: Vec<AnchorSeen> = []
+    keys: Vec<Keys> = []
+    ordered: Vec<Keys> = []
+    indent: Indents = Indents {}
+    flow_depth: i64 = 0
+    /// The first quote character of the file.
+    quote: u8 = 0
+    /// Whether this document declares YAML 1.2.
+    yaml12: bool = false
+}
+
+priv struct Input {
+    tokens: Vec<Token>
+    extra: std.bytes.Bytes
+}
+
+priv fn report(mut r: Run, line: u64, col: u64, move text: str) {
+    let rule = r.rule
+    let warning = r.warning
+    r.held.push(Problem { line, col, rule, warning, text })
+}
+
+/// Reports at a token's first character.
+priv fn report_at(mut r: Run, t: Token, move text: str) { report(mut r, t.start.line + 1, t.start.col + 1, text) }
+
+priv fn kind_at(in_: Input, i: u64) -> Kind { if i < in_.tokens.len() { in_.tokens[i].kind } else { .Nothing } }
+
+priv fn kind_before(in_: Input, i: u64) -> Kind { if i > 0 { in_.tokens[i - 1].kind } else { .Nothing } }
+
+priv fn text_of(in_: Input, src: [u8], i: u64) -> [u8] from { in_, src } { value_of(in_.tokens[i], src, in_.extra.view_of()) }
+
+priv fn shown(in_: Input, src: [u8], i: u64) -> str { std.text.from_utf8_lossy(text_of(in_, src, i)) }
+
+/// Checks the space between token `i` and the next one on the same line. -1 means no limit.
+priv fn spaces_after(mut r: Run, in_: Input, i: u64, least: i64, most: i64, few: str, many: str) {
+    if i + 1 >= in_.tokens.len() { return }
+    let t = in_.tokens[i]
+    let next = in_.tokens[i + 1]
+    if t.end.line != next.start.line { return }
+    let n = next.start.ptr.to_i64() - t.end.ptr.to_i64()
+    if most != -1 && n > most { report(mut r, t.start.line + 1, next.start.col, many.clone()) }
+    else if least != -1 && n < least { report(mut r, t.start.line + 1, next.start.col + 1, few.clone()) }
+}
+
+priv fn spaces_before(mut r: Run, in_: Input, src: [u8], i: u64, least: i64, most: i64, few: str, many: str) {
+    if i == 0 { return }
+    let t = in_.tokens[i]
+    let prev = in_.tokens[i - 1]
+    // Some scalars end at the start of the next line.
+    if prev.end.line != t.start.line || (prev.end.ptr > 0 && src[prev.end.ptr - 1] == '\n') { return }
+    let n = t.start.ptr.to_i64() - prev.end.ptr.to_i64()
+    if most != -1 && n > most { report(mut r, t.start.line + 1, t.start.col, many.clone()) }
+    else if least != -1 && n < least { report(mut r, t.start.line + 1, t.start.col + 1, few.clone()) }
+}
+
+/// Whether a key token is written as `?`.
+priv fn is_explicit(t: Token, src: [u8]) -> bool { t.start.ptr < t.end.ptr && src[t.start.ptr] == '?' }
+
+priv fn check_inside(mut r: Run, in_: Input, src: [u8], i: u64, o: Inside, open: Kind, close: Kind, name: str, forbidden: str) {
+    let k = in_.tokens[i].kind
+    let empty = kind_at(in_, i + 1) == close
+    if k == open {
+        if o.forbid || (o.forbid_filled && !empty) {
+            report(mut r, in_.tokens[i].start.line + 1, in_.tokens[i].end.col + 1, "forbidden flow $forbidden")
+        } else if empty {
+            let least = if o.least_empty != -1 { o.least_empty } else { o.least }
+            let most = if o.most_empty != -1 { o.most_empty } else { o.most }
+            spaces_after(mut r, in_, i, least, most, "too few spaces inside empty $name", "too many spaces inside empty $name")
+        } else { spaces_after(mut r, in_, i, o.least, o.most, "too few spaces inside $name", "too many spaces inside $name") }
+    } else if k == close && kind_before(in_, i) != open {
+        spaces_before(mut r, in_, src, i, o.least, o.most, "too few spaces inside $name", "too many spaces inside $name")
+    }
+}
+
+/// Runs the current rule on token `i`.
+priv fn check_token(mut r: Run, o: Settings, in_: Input, src: [u8], i: u64) needs { LocaleSys } {
+    let t = in_.tokens[i]
+    let k = t.kind
+    match r.rule {
+        .Anchors => check_anchors(mut r, o, in_, src, i)
+        .Braces => {
+            if k is .FlowMapStart | .FlowMapEnd {
+                check_inside(mut r, in_, src, i, o.braces, .FlowMapStart, .FlowMapEnd, "braces", "mapping")
+            }
+        }
+        .Brackets => {
+            if k is .FlowSeqStart | .FlowSeqEnd {
+                check_inside(mut r, in_, src, i, o.brackets, .FlowSeqStart, .FlowSeqEnd, "brackets", "sequence")
+            }
+        }
+        .Colons => {
+            if k is .Value {
+                // `*alias :` needs its space.
+                if kind_before(in_, i) is .Alias && t.start.ptr == in_.tokens[i - 1].end.ptr + 1 { return }
+                spaces_before(mut r, in_, src, i, -1, o.colon_before, "", "too many spaces before colon")
+                spaces_after(mut r, in_, i, -1, o.colon_after, "", "too many spaces after colon")
+            } else if k is .Key && is_explicit(t, src) {
+                spaces_after(mut r, in_, i, -1, o.colon_after, "", "too many spaces after question mark")
+            }
+        }
+        .Commas => {
+            if !(k is .FlowEntry) { return }
+            if i > 0 && o.comma_before != -1 && in_.tokens[i - 1].end.line < t.start.line {
+                report(mut r, t.start.line + 1, std.num.max(t.start.col, 1), "too many spaces before comma")
+            } else { spaces_before(mut r, in_, src, i, -1, o.comma_before, "", "too many spaces before comma") }
+            spaces_after(mut r, in_, i, o.comma_after_least, o.comma_after, "too few spaces after comma", "too many spaces after comma")
+        }
+        .DocumentEnd => {
+            if !o.end_present {
+                if k is .DocEnd { report_at(mut r, t, "found forbidden document end \"...\"") }
+                return
+            }
+            let prev = kind_before(in_, i)
+            if prev is .DocEnd | .StreamStart { return }
+            if k is .StreamEnd { report(mut r, t.start.line, 1, "missing document end \"...\"") }
+            else if k is .DocStart && !(prev is .Directive) { report(mut r, t.start.line + 1, 1, "missing document end \"...\"") }
+        }
+        .DocumentStart => {
+            if o.start_present {
+                if kind_before(in_, i) is .StreamStart | .DocEnd | .Directive && !(k is .DocStart | .Directive | .StreamEnd) {
+                    report(mut r, t.start.line + 1, 1, "missing document start \"---\"")
+                }
+            } else if k is .DocStart { report_at(mut r, t, "found forbidden document start \"---\"") }
+        }
+        .EmptyValues => {
+            let next = kind_at(in_, i + 1)
+            let kind = if k is .Value && o.empty_block && next is .Key | .BlockEnd { "block mapping" }
+                else if k is .Value && o.empty_flow && next is .FlowEntry | .FlowMapEnd { "flow mapping" }
+                else if k is .BlockEntry && o.empty_sequence && next is .Key | .BlockEnd | .BlockEntry { "block sequence" }
+                else { return }
+            report(mut r, t.start.line + 1, t.end.col + 1, "empty value in $kind")
+        }
+        .FloatValues => { if is_plain(in_, i) { check_float(mut r, o, in_, src, i) } }
+        .Hyphens => {
+            if k is .BlockEntry { spaces_after(mut r, in_, i, -1, o.hyphen_after, "", "too many spaces after hyphen") }
+        }
+        .Indentation => check_indentation(mut r, o, in_, src, i)
+        .KeyDuplicates => check_duplicates(mut r, o, in_, src, i)
+        .KeyOrdering => check_order(mut r, o, in_, src, i)
+        .OctalValues => {
+            if !is_plain(in_, i) { return }
+            let v = text_of(in_, src, i)
+            if v.len < 2 || v[0] != '0' { return }
+            let from: u64 = if v[1] == 'o' { 2 } else { 1 }
+            if v.len == from || digits(v, from, 8, false) != v.len { return }
+            let kind = if from == 1 && o.octal_implicit { "implicit" } else if from == 2 && o.octal_explicit { "explicit" } else { return }
+            report(mut r, t.start.line + 1, t.end.col + 1, "forbidden $kind octal value \"${shown(in_, src, i)}\"")
+        }
+        .QuotedStrings => check_quotes(mut r, o, in_, src, i)
+        .Truthy => check_truthy(mut r, o, in_, src, i)
+        _ => {}
+    }
+}
+
+/// A plain scalar without a tag.
+priv fn is_plain(in_: Input, i: u64) -> bool {
+    in_.tokens[i].kind is .Scalar && in_.tokens[i].style == 0 && !(kind_before(in_, i) is .Tag)
+}
+
+priv fn check_anchors(mut r: Run, o: Settings, in_: Input, src: [u8], i: u64) {
+    let t = in_.tokens[i]
+    if t.kind is .StreamStart | .DocStart | .DocEnd { r.anchors.clear() }
+    let at: Option<u64> = .None
+    if t.kind is .Alias | .Anchor {
+        let name = text_of(in_, src, i)
+        for n in 0..r.anchors.len() {
+            if text_of(in_, src, r.anchors[n].token).eq(name) {
+                at = .Some(n)
+                break
+            }
+        }
+    }
+    if o.undeclared_aliases && t.kind is .Alias && at.is_none() {
+        report_at(mut r, t, "found undeclared alias \"${shown(in_, src, i)}\"")
+    }
+    if o.duplicated_anchors && t.kind is .Anchor && at.is_some() {
+        report_at(mut r, t, "found duplicated anchor \"${shown(in_, src, i)}\"")
+    }
+    if o.unused_anchors {
+        if kind_at(in_, i + 1) is .StreamEnd | .DocStart | .DocEnd {
+            for n in 0..r.anchors.len() {
+                let a = r.anchors[n]
+                if !a.used { report(mut r, a.line + 1, a.col + 1, "found unused anchor \"${shown(in_, src, a.token)}\"") }
+            }
+        } else if t.kind is .Alias && at is .Some(n) { r.anchors[n].used = true }
+    }
+    if t.kind is .Anchor {
+        let a = AnchorSeen { token: i, line: t.start.line, col: t.start.col }
+        if at is .Some(n) { r.anchors[n] = a } else { r.anchors.push(a) }
+    }
+}
+
+priv fn check_float(mut r: Run, o: Settings, in_: Input, src: [u8], i: u64) {
+    let v = text_of(in_, src, i)
+    let t = in_.tokens[i]
+    let p = after_sign(v)
+    if o.float_nan && any_of(v, [".nan", ".NaN", ".NAN"]) { report_at(mut r, t, "forbidden not a number value \"${shown(in_, src, i)}\"") }
+    if o.float_inf && any_of(v[p..], [".inf", ".Inf", ".INF"]) { report_at(mut r, t, "forbidden infinite value \"${shown(in_, src, i)}\"") }
+    // [sign] digits [. digits] [e [sign] digits]
+    let whole = digits(v, p, 10, false)
+    let end = whole
+    let decimals = false
+    if peek(v, whole) == '.' {
+        end = digits(v, whole + 1, 10, false)
+        decimals = end > whole + 1
+        if whole == p && !decimals { return }
+    } else if whole == p { return }
+    let scientific = false
+    if end < v.len && (v[end] == 'e' || v[end] == 'E') {
+        let from = end + 1
+        if peek(v, from) == '-' || peek(v, from) == '+' { from += 1 }
+        end = digits(v, from, 10, false)
+        if end == from { return }
+        scientific = true
+    }
+    if end != v.len { return }
+    if o.float_scientific && scientific { report_at(mut r, t, "forbidden scientific notation \"${shown(in_, src, i)}\"") }
+    if o.float_numeral && whole == p && decimals { report_at(mut r, t, "forbidden decimal missing 0 prefix \"${shown(in_, src, i)}\"") }
+}
+
+/// Follows openings and closings; answers whether token `i` starts a scalar key of a mapping.
+priv fn at_key(mut stack: Vec<Keys>, in_: Input, i: u64) -> bool {
+    match in_.tokens[i].kind {
+        .BlockMapStart | .FlowMapStart => {
+            stack.push(Keys { mapping: true })
+            false
+        }
+        .BlockSeqStart | .FlowSeqStart => {
+            stack.push(Keys { mapping: false })
+            false
+        }
+        .BlockEnd | .FlowMapEnd | .FlowSeqEnd => {
+            if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+            false
+        }
+        .Key => kind_at(in_, i + 1) is .Scalar && stack.len() > 0 && stack[stack.len() - 1].mapping
+        _ => false
+    }
+}
+
+/// From this many keys on, a set answers most lookups.
+const MANY_KEYS: u64 = 32
+
+priv fn check_duplicates(mut r: Run, o: Settings, in_: Input, src: [u8], i: u64) {
+    if !at_key(mut r.keys, in_, i) { return }
+    let key = text_of(in_, src, i + 1)
+    let hash = std.hash.fnv1a(key)
+    let top = r.keys.len() - 1
+    let n = r.keys[top].seen.len()
+    let found = false
+    if n < MANY_KEYS || r.keys[top].hashes.contains(hash) {
+        for s in r.keys[top].seen {
+            if s.hash == hash && text_of(in_, src, s.token).eq(key) {
+                found = true
+                break
+            }
+        }
+    }
+    if found && (o.merge_keys || !key.eq(b"<<")) {
+        report_at(mut r, in_.tokens[i + 1], "duplication of key \"${shown(in_, src, i + 1)}\" in mapping")
+        return
+    }
+    if found { return }
+    r.keys[top].seen.push(KeySeen { hash, token: i + 1 })
+    if n + 1 == MANY_KEYS {
+        for x in 0..n { let h = r.keys[top].seen[x].hash; let _ = r.keys[top].hashes.insert(h) }
+    }
+    if n + 1 >= MANY_KEYS { let _ = r.keys[top].hashes.insert(hash) }
+}
+
+priv fn check_order(mut r: Run, o: Settings, in_: Input, src: [u8], i: u64) needs { LocaleSys } {
+    if !at_key(mut r.ordered, in_, i) { return }
+    let key = text_of(in_, src, i + 1)
+    if any_match(mut r, o.unordered_keys, key) { return }
+    let top = r.ordered.len() - 1
+    if r.ordered[top].greatest is .Some(g) && (one_of(0, key) || one_of(0, text_of(in_, src, g))) {
+        if r.crash.is_none() { r.crash = .Some("ValueError: embedded null character") }
+        return
+    }
+    let wide = if r.has_locale { wide_text(key) } else { [] }
+    let wrong = false
+    if r.has_locale { for t in r.ordered[top].texts { if sorts_before(wide, t) { wrong = true } } }
+    else if r.ordered[top].greatest is .Some(g) { wrong = less(key, text_of(in_, src, g)) }
+    if wrong {
+        report_at(mut r, in_.tokens[i + 1], "wrong ordering of key \"${shown(in_, src, i + 1)}\" in mapping")
+        return
+    }
+    r.ordered[top].greatest = .Some(i + 1)
+    if r.has_locale { r.ordered[top].texts.push(wide) }
+}
+
+/// Byte order, which for UTF-8 is character order.
+priv fn less(a: [u8], b: [u8]) -> bool {
+    let n = std.num.min(a.len, b.len)
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len < b.len
+}
+
+priv fn check_truthy(mut r: Run, o: Settings, in_: Input, src: [u8], i: u64) {
+    let t = in_.tokens[i]
+    let prev = kind_before(in_, i)
+    match t.kind {
+        .Directive => { if src[t.from..t.to].eq(b"YAML") { r.yaml12 = t.a == 1 && t.b == 2 } }
+        .DocStart => { if !(prev is .Directive) { r.yaml12 = false } }
+        .DocEnd => { r.yaml12 = false }
+        .Scalar => {
+            if t.style != 0 || prev is .Tag || (prev is .Key && !o.truthy_keys) { return }
+            let v = text_of(in_, src, i)
+            if v.len < 2 || v.len > 5 || !(resolve(v) is .Bool) { return }
+            if r.yaml12 && !any_of(v, ["TRUE", "True", "true", "FALSE", "False", "false"]) { return }
+            for w in o.truthy_allowed { if v.eq(w) { return } }
+            report_at(mut r, t, "truthy value should be one of [${std.text.join(o.truthy_allowed, ", ")}]")
+        }
+        _ => {}
+    }
+}

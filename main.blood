@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Options and output follow yamllint's cli.py, Copyright (C) 2016 Adrien Vergé.
+
+/// A linter for YAML files that reads yamllint's configuration and prints the same reports.
+namespace yamllint
+
+/// Write out once this much has gathered.
+const CHUNK: u64 = 65536
+
+@derive(Copy, Eq)
+priv enum Style { Parsable, Standard, Colored, Github }
+
+/// The last line of a Python traceback.
+priv fn print_crash(why: str) needs { std.sys.Env, std.sys.Stdio } {
+    let at = (try why.find(": ")).ok() ?? 0
+    let color = wants_color(2) && at > 0
+    let name = why[..at].clone()
+    let rest = if at > 0 { why[at + 2..].clone() } else { "" }
+    std.sys.Stdio.eprintln(if color { "${paint(name, "1;35", true)}: ${paint(rest, "35", true)}" } else { why })
+}
+
+/// Something could not be read. The run stops.
+priv struct Unreadable { why: str }
+
+pub fn main() -> u8 { provide { std.sys.Host, std.os.Libc, LocaleSys } { start(std.os.args()) } }
+
+priv fn start(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.os.Libc, LocaleSys } {
+    let o = try { parse_options(args)? } catch {
+        Misuse { why } => {
+            let color = wants_color(2)
+            let who = "$PROGRAM: ${paint("error:", "1;35", color)}"
+            std.sys.Stdio.eprintln("${usage(terminal_columns(), color)}$who ${paint(why, "35", color)}")
+            return 2
+        }
+        Crash { why } => {
+            print_crash(why)
+            return 1
+        }
+    }
+    if o.help || o.version {
+        let text = if o.help { help(terminal_columns(), wants_color(1)) } else {
+            let width = terminal_columns()
+            "${std.text.join(wrap(VERSION, if width > 13 { width - 2 } else { 11 }), "\n")}\n"
+        }
+        return try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+    try { run(o)? } catch {
+        BadConfig { why } | Unreadable { why } => {
+            std.sys.Stdio.eprintln(why)
+            255
+        }
+        Crash { why } => {
+            print_crash(why)
+            1
+        }
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 1 } else {
+            std.sys.Stdio.eprintln("yamllint-blood: cannot write: $kind")
+            1
+        }
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(std.sys.FileKind.File) }
+
+/// What `path` is, following links.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return .None }
+    if !(st.kind is .Symlink) { return .Some(st.kind) }
+    let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { return .None }
+    let .Some(target) = (try std.sys.Fs.stat(real)).ok() else { return .None }
+    .Some(target.kind)
+}
+
+/// The configuration file of this project: here or in a folder above, up to the home folder.
+priv fn project_config(home: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = "."
+    let real = std.sys.Fs.resolve(".") ?? "/"
+    let real_home = if home.len() > 0 { std.path.normalize(home) } else { "" }
+    while true {
+        for name in [".yamllint", ".yamllint.yaml", ".yamllint.yml"] {
+            let path = "$dir/$name"
+            if is_file(path) { return .Some(path) }
+        }
+        if real == "/" || real == real_home { return .None }
+        real = std.path.parent(real) ?? "/"
+        dir = "$dir/.."
+    }
+    .None
+}
+
+priv fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn find_config(o: Options) -> Config needs { std.sys.Fs, std.sys.Env } fails { BadConfig, Crash } {
+    let encoding = std.sys.Env.var("YAMLLINT_FILE_ENCODING")
+    if o.config_data is .Some(data) {
+        return config_from(if data.len() > 0 && !data.contains(":") { "extends: $data" } else { data.clone() }, encoding)?
+    }
+    if o.config_file is .Some(path) { return config_file(path, encoding)? }
+    let home = setting("HOME")
+    if project_config(home) is .Some(path) { return config_file(path, encoding)? }
+    let own = "$home/.config/yamllint/config"
+    // An empty variable still counts, as in yamllint.
+    if std.sys.Env.var("YAMLLINT_CONFIG_FILE") is .Some(named) {
+        own = if named == "~" || named.starts_with("~/") { "$home${named[1..].clone()}" } else { named }
+    } else if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(base) {
+        own = if base.len() == 0 || base.ends_with("/") { "${base}yamllint/config" } else { "$base/yamllint/config" }
+    }
+    if is_file(own) { return config_file(own, encoding)? }
+    config_from("extends: default", encoding)?
+}
+
+/// Adds the YAML files under `dir`: files first, then folders, each in the order of the file system. Links to
+/// folders are not followed, and folders that cannot be read are skipped. All as in yamllint.
+priv fn walk(dir: str, conf: Config, mut out: Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return }
+    // `Fs.list` sorts by name, the system does not.
+    let raw: Vec<str> = []
+    if (try std.os.list_dir(dir)).ok() is .Some(found) { for e in found { raw.push(e.name.clone()) } }
+    if raw.len() == entries.len() {
+        let places: Map<str, u64> = Map.new()
+        for i in 0..entries.len() { places.insert(entries[i].name.clone(), i) }
+        let ordered = entries.clone()
+        let known = true
+        for i in 0..raw.len() { if (try places.get(raw[i])).ok() is .Some(at) { ordered[i] = entries[at].clone() } else { known = false } }
+        if known { entries = ordered }
+    }
+    let folders: Vec<str> = []
+    for e in entries {
+        let path = if dir.ends_with("/") { "$dir${e.name}" } else { "$dir/${e.name}" }
+        let kind = e.kind
+        if kind is .Dir {
+            folders.push(path)
+            continue
+        }
+        if !is_matched(conf.yaml_files, e.name) || is_matched(conf.ignore, path) { continue }
+        if kind is .Symlink && kind_of(path) is .Some(std.sys.FileKind.Dir) { continue }
+        out.push(path)
+    }
+    for f in folders { walk(f, conf, mut out) }
+}
+
+priv fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, LocaleSys } fails { BadConfig, Unreadable, Crash, std.sys.IoError } {
+    let encoding = std.sys.Env.var("YAMLLINT_FILE_ENCODING")
+    if encoding.is_some() {
+        std.sys.Stdio.eprintln("UserWarning: YAMLLINT_FILE_ENCODING is meant for temporary workarounds. It may be removed in a future version of yamllint.")
+    }
+    let conf = find_config(o)?
+    if conf.locale is .Some(name) { set_locale(name)? }
+    let files: Vec<str> = []
+    for f in o.files {
+        if kind_of(f) is .Some(std.sys.FileKind.Dir) { walk(f, conf, mut files) } else { files.push(f.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    if o.list {
+        for f in files { if !is_matched(conf.ignore, f) { out.push_str("$f\n") } }
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
+    let style: Style = match o.format {
+        "parsable" => .Parsable
+        "standard" => .Standard
+        "colored" => .Colored
+        "github" => .Github
+        _ => if std.sys.Env.var("GITHUB_ACTIONS").is_some() && std.sys.Env.var("GITHUB_WORKFLOW").is_some() { .Github }
+            else if std.sys.Stdio.is_tty(1) { .Colored } else { .Standard }
+    }
+    let worst: u8 = 0
+    if o.stdin {
+        let raw = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut raw)? > 0 {}
+        if !is_matched(conf.ignore, "") { worst = printed(move raw, encoding, conf, "", "stdin", style, o.no_warnings, mut out)? }
+    }
+    for f in files {
+        let path = if f.starts_with("./") { f[2..].clone() } else { f.clone() }
+        let raw = std.bytes.Bytes.new()
+        try { std.sys.Fs.read_into(f, mut raw)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.write_out(out.view_of())?
+                fail Unreadable { why: os_error(kind, f).1 }
+            }
+        }
+        if is_matched(conf.ignore, path) { continue }
+        let level = printed(move raw, encoding, conf, path, f, style, o.no_warnings, mut out)?
+        if level > worst { worst = level }
+        if out.len() > CHUNK {
+            std.sys.Stdio.write_out(out.view_of())?
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    if worst == 2 { 1 } else if worst == 1 && o.strict { 2 } else { 0 }
+}
+
+/// `check_text`, but what was found before a Python error is still written.
+priv fn printed(move raw: std.bytes.Bytes, encoding: Option<str>, conf: Config, path: str, name: str, style: Style, no_warnings: bool,
+    mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, LocaleSys } fails { Crash, std.sys.IoError } {
+    try { check_text(move raw, encoding, conf, path, name, style, no_warnings, mut out)? } catch {
+        Crash { why } => {
+            std.sys.Stdio.write_out(out.view_of())?
+            fail Crash { why }
+        }
+    }
+}
+
+/// Lints one text and prints its problems. Returns 2 for errors, 1 for warnings, else 0.
+priv fn check_text(move raw: std.bytes.Bytes, encoding: Option<str>, conf: Config, path: str, name: str, style: Style, no_warnings: bool,
+    mut out: std.bytes.Bytes) -> u8 needs { LocaleSys } fails { Crash } {
+    let text = try { decode(move raw, encoding)? } catch { BadText { why } => fail Crash { why } }
+    let found = lint(text.view_of(), conf, path)
+    let worst: u8 = 0
+    let first = true
+    for p in found.0 {
+        let level: u8 = if p.warning { 1 } else { 2 }
+        if level > worst { worst = level }
+        if no_warnings && p.warning { continue }
+        if first && !(style is .Parsable) {
+            match style {
+                .Github => out.push_str("::group::$name\n")
+                .Colored => out.push_str("\x1b[4m$name\x1b[0m\n")
+                _ => out.push_str("$name\n")
+            }
+        }
+        first = false
+        show(mut out, p, name, style)
+    }
+    if found.1 is .Some(why) { fail Crash { why: why.clone() } }
+    if !first {
+        if style is .Github { out.push_str("::endgroup::\n") }
+        if !(style is .Parsable) { out.push_byte('\n') }
+    }
+    worst
+}
+
+priv fn pad(mut out: std.bytes.Bytes, from: u64, width: u64) {
+    while out.len() < from + width { out.push_byte(' ') }
+}
+
+priv fn show(mut out: std.bytes.Bytes, p: Problem, name: str, style: Style) {
+    let level = if p.warning { "warning" } else { "error" }
+    let rule = rule_name(p.rule)
+    let at = out.len()
+    match style {
+        .Parsable => {
+            out.push_str("$name:${p.line}:${p.col}: [$level] ${p.text}")
+            if rule.len() > 0 { out.push_str(" ($rule)") }
+        }
+        .Github => {
+            out.push_str("::$level file=$name,line=${p.line},col=${p.col}::${p.line}:${p.col} ")
+            if rule.len() > 0 { out.push_str("[$rule] ") }
+            out.push_str(p.text)
+        }
+        .Standard => {
+            out.push_str("  ${p.line}:${p.col}")
+            pad(mut out, at, 12)
+            out.push_str(level)
+            pad(mut out, at, 21)
+            out.push_str(p.text)
+            if rule.len() > 0 { out.push_str("  ($rule)") }
+        }
+        .Colored => {
+            out.push_str("  \x1b[2m${p.line}:${p.col}\x1b[0m")
+            pad(mut out, at, 20)
+            out.push_str(if p.warning { "\x1b[33mwarning\x1b[0m" } else { "\x1b[31merror\x1b[0m" })
+            pad(mut out, at, 38)
+            out.push_str(p.text)
+            if rule.len() > 0 { out.push_str("  \x1b[2m($rule)\x1b[0m") }
+        }
+    }
+    out.push_byte('\n')
+}
+

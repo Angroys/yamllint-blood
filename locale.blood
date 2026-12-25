@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// The order of keys in a language, as the system's C library sorts it.
+namespace yamllint
+
+/// The two C functions that Python's `locale` uses.
+priv shareable extern service LocaleSys {
+    fn set(category: i32, name: std.ffi.CStr) -> Option<std.ffi.CStr> = "setlocale";
+    fn compare(@ptr a: [u32], @ptr b: [u32]) -> i32 = "wcscoll";
+}
+
+/// Switches to a locale; the empty name is the one of the environment.
+priv fn set_locale(name: str) needs { LocaleSys } fails { Crash } {
+    let all: i32 = if std.os.target() is .Linux { 6 } else { 0 }
+    let known = provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(name)).ok() is .Some(c) { LocaleSys.set(all, c).is_some() } else { false }
+    }
+    if !known { fail Crash { why: "locale.Error: unsupported locale setting" } }
+}
+
+/// The characters of `v` and the zero that ends a C string.
+priv fn wide_text(v: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p: u64 = 0
+    while p < v.len {
+        let c = char_at(v, p)
+        out.push(c.0)
+        p += c.1
+    }
+    out.push(0)
+    out
+}
+
+priv fn sorts_before(a: Vec<u32>, b: Vec<u32>) -> bool needs { LocaleSys } { LocaleSys.compare(a.view_of(), b.view_of()) < 0 }
+
+test "keys sort by a locale" {
+    provide { LocaleSys } {
+        set_locale("en_US.UTF-8")?
+        assert sorts_before(wide_text("a"), wide_text("B"))
+        set_locale("C")?
+        assert !sorts_before(wide_text("a"), wide_text("B"))
+        let refused = try { set_locale("no_SUCH")?; "" } catch { Crash { why } => why }
+        assert refused == "locale.Error: unsupported locale setting"
+    }
+}

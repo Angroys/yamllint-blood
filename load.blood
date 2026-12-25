@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Follows PyYAML's composer.py and constructor.py (MIT, see LICENSE-PYYAML), with the same errors in the same order.
+
+/// Reads a configuration as PyYAML's `safe_load` does.
+namespace yamllint
+
+const YAML_TAG: str = "tag:yaml.org,2002:"
+
+/// Nesting that ends Python with a RecursionError.
+const DEEPEST: u64 = 480
+
+@derive(Copy, Eq)
+priv enum NodeKind { Scalar, Seq, Map }
+
+priv struct Node {
+    kind: NodeKind
+    tag: str
+    text: str = ""
+    /// The items of a sequence, or the keys and values of a mapping in turn. Indices, so nodes can be shared.
+    items: Vec<u32> = []
+    start: Mark
+    /// Merge keys are resolved.
+    flat: bool = false
+    made: bool = false
+}
+
+priv struct Loader {
+    events: Vec<Event>
+    /// What ended the events early.
+    error: Option<SyntaxError>
+    at: u64 = 0
+    nodes: Vec<Node> = []
+    anchors: Vec<(str, u32)> = []
+    /// Collections still to fill.
+    waiting: Vec<u32> = []
+    /// %TAG lines, as token numbers.
+    handles: Vec<u64> = []
+}
+
+/// The lines PyYAML prints for an error in `src`.
+pub fn SyntaxError.explain(e: SyntaxError, src: [u8]) -> str {
+    let out = e.context.clone()
+    if e.since is .Some(m) && (!e.placed || m.line != e.line || m.col != e.col) { out = "$out\n${show_mark(m, src)}" }
+    out = if out.len() > 0 { "$out\n${e.problem}" } else { e.problem.clone() }
+    if e.placed { out = "$out\n${show_mark(Mark { ptr: e.ptr, line: e.line, col: e.col }, src)}" }
+    out
+}
+
+/// `in "...", line 1, column 2` and that part of the line, with a caret under the place.
+priv fn show_mark(m: Mark, src: [u8]) -> str {
+    let start = std.num.min(m.ptr, src.len)
+    let before: u64 = 0
+    let head = ""
+    while start > 0 && !(break_before(src, start)) {
+        start = back_one(src, start)
+        before += 1
+        if before >= 37 {
+            head = " ... "
+            for _ in 0..5 { start += char_at(src, start).1 }
+            before -= 5
+            break
+        }
+    }
+    let end = std.num.min(m.ptr, src.len)
+    let after: u64 = 0
+    let tail = ""
+    while !ends_line(src, end) {
+        end += char_at(src, end).1
+        after += 1
+        if after >= 37 {
+            tail = " ... "
+            for _ in 0..5 { end = back_one(src, end) }
+            break
+        }
+    }
+    let shown = std.text.from_utf8_lossy(src[start..end])
+    let gap = std.bytes.Bytes.new()
+    for _ in 0..4 + before + head.len() { gap.push_byte(' ') }
+    "  in \"<unicode string>\", line ${m.line + 1}, column ${m.col + 1}:\n    $head$shown$tail\n${std.text.from_utf8_lossy(gap.view_of())}^"
+}
+
+priv fn break_before(src: [u8], p: u64) -> bool { break_len(src, back_one(src, p)) > 0 }
+
+/// An error of Python itself, which names no place.
+priv fn python_error(move problem: str) -> SyntaxError { SyntaxError { problem, line: 0, col: 0, placed: false } }
+
+priv fn at_mark(m: Mark, move problem: str) -> SyntaxError { SyntaxError { problem, line: m.line, col: m.col, ptr: m.ptr } }
+
+priv fn at_marks(context: str, since: Mark, m: Mark, move problem: str) -> SyntaxError {
+    SyntaxError { context: context.clone(), since: .Some(since), ..at_mark(m, problem) }
+}
+
+/// Reads one document into a value.
+pub fn load(src: [u8]) -> Value fails { SyntaxError } {
+    if find_unprintable(src) is .Some(at) {
+        let code = std.bytes.Bytes.new()
+        code.push_hex(char_at(src, at).0.to_u64(), 4, .Lower)
+        let place = chars_in(src, 0, at)
+        fail python_error("unacceptable character #x${std.text.from_utf8_lossy(code.view_of())}: special characters are not allowed\n  in \"<unicode string>\", position $place")
+    }
+    let s = scan(src, std.u64.MAX)
+    let found = parse_events(src, s)
+    let l = Loader { events: found.0, error: found.1 }
+    if l.events.len() == 0 {
+        if l.error is .Some(e) { fail e.clone() }
+        return .Null
+    }
+    for i in 1..s.tokens.len() {
+        let t = s.tokens[i]
+        if t.kind is .DocEnd { continue }
+        if !(t.kind is .Directive) { break }
+        if src[t.from..t.to].eq(b"TAG") { l.handles.push(i) }
+    }
+    let _ = next_event(mut l)?
+    let root = compose(mut l, src, s, 0)?
+    if l.at < l.events.len() {
+        fail SyntaxError {
+            context: "expected a single document in the stream", since: .Some(l.nodes[root.to_u64()].start),
+            ..at_mark(l.events[l.at].start, "but found another document")
+        }
+    }
+    if l.error is .Some(e) { fail e.clone() }
+    construct(mut l, root)?
+    let i: u64 = 0
+    while i < l.waiting.len() {
+        fill(mut l, l.waiting[i])?
+        i += 1
+    }
+    to_value(l, root, 0)
+}
+
+priv fn next_event(mut l: Loader) -> Event fails { SyntaxError } {
+    if l.at == l.events.len() {
+        if l.error is .Some(e) { fail e.clone() }
+        return Event { kind: .DocStart }
+    }
+    l.at += 1
+    l.events[l.at - 1]
+}
+
+priv fn token_text(s: Scan, src: [u8], at: u64) -> str {
+    std.text.from_utf8_lossy(value_of(s.tokens[at], src, s.extra.view_of()))
+}
+
+/// The full tag of a tag token.
+priv fn tag_text(l: Loader, src: [u8], s: Scan, at: u64) -> str {
+    let t = s.tokens[at]
+    if t.end.ptr - t.start.ptr == 1 { return "!" }
+    if t.b == t.a { return uri_text(src[t.start.ptr + 2..t.end.ptr - 1]) }
+    let handle = src[t.a..t.b]
+    let prefix = if handle.eq(b"!!") { YAML_TAG } else { "!" }
+    for h in l.handles {
+        let d = s.tokens[h]
+        if src[d.a..d.b].eq(handle) {
+            let from = d.b
+            while peek(src, from) == ' ' { from += 1 }
+            prefix = uri_text(src[from..d.end.ptr])
+        }
+    }
+    "$prefix${uri_text(src[t.b..t.end.ptr])}"
+}
+
+priv fn uri_text(v: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < v.len {
+        if v[i] == '%' && i + 2 < v.len + 0 {
+            out.push_byte((hex_value(v[i + 1]) * 16 + hex_value(v[i + 2])).to_u8())
+            i += 3
+        } else {
+            out.push_byte(v[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn find_anchor(l: Loader, name: str) -> Option<u32> {
+    for a in l.anchors { if a.0 == name { return .Some(a.1) } }
+    .None
+}
+
+priv fn compose(mut l: Loader, src: [u8], s: Scan, depth: u64) -> u32 fails { SyntaxError } {
+    if depth > DEEPEST { fail python_error("maximum recursion depth exceeded") }
+    let e = next_event(mut l)?
+    let id = l.nodes.len().to_u32()
+    if e.kind is .Alias {
+        let name = token_text(s, src, e.token ?? 0)
+        let .Some(n) = find_anchor(l, name) else { fail at_mark(e.start, "found undefined alias ${repr(name)}") }
+        return n
+    }
+    if e.anchor is .Some(t) {
+        let name = token_text(s, src, t)
+        if find_anchor(l, name) is .Some(first) {
+            fail at_marks("found duplicate anchor ${repr(name)}; first occurrence", l.nodes[first.to_u64()].start, e.start, "second occurrence")
+        }
+        l.anchors.push((name, id))
+    }
+    let tag = if e.tag is .Some(t) { tag_text(l, src, s, t) } else { "" }
+    let guess = tag.len() == 0 || tag == "!"
+    if e.kind is .Scalar {
+        let text = if e.token is .Some(t) { token_text(s, src, t) } else { "" }
+        let quoted = tag.len() == 0 && e.token is .Some(k) && s.tokens[k].style != 0
+        let name = if !guess { tag } else if quoted { "${YAML_TAG}str" } else { "$YAML_TAG${tag_name(resolve(text))}" }
+        l.nodes.push(Node { kind: .Scalar, tag: name, text, start: e.start })
+        return id
+    }
+    let is_map = e.kind is .MapStart
+    let name = if !guess { tag } else if is_map { "${YAML_TAG}map" } else { "${YAML_TAG}seq" }
+    l.nodes.push(Node { kind: if is_map { .Map } else { .Seq }, tag: name, start: e.start })
+    while true {
+        if l.at < l.events.len() && l.events[l.at].kind is .SeqEnd | .MapEnd { break }
+        let child = compose(mut l, src, s, depth + 1)?
+        l.nodes[id.to_u64()].items.push(child)
+    }
+    l.at += 1
+    id
+}
+
+priv fn tag_name(t: Tag) -> str {
+    match t {
+        .Text => "str"
+        .Bool => "bool"
+        .Int => "int"
+        .Float => "float"
+        .Null => "null"
+        .Merge => "merge"
+        .Time => "timestamp"
+        .Default => "value"
+    }
+}
+
+priv fn kind_name(l: Loader, n: u32) -> str {
+    match l.nodes[n.to_u64()].kind { .Scalar => "scalar", .Seq => "sequence", .Map => "mapping" }
+}
+
+/// The YAML type a node was tagged with, or nothing for tags of others.
+priv fn short_tag(l: Loader, n: u32) -> str {
+    let tag = l.nodes[n.to_u64()].tag.clone()
+    if tag.starts_with(YAML_TAG) { tag[YAML_TAG.len()..].clone() } else { "" }
+}
+
+priv fn is_collection_tag(tag: str) -> bool { any_of(tag, ["map", "seq", "set", "omap", "pairs"]) }
+
+/// Checks a node and everything a plain value depends on. Collections are filled later, as in PyYAML.
+priv fn construct(mut l: Loader, n: u32) fails { SyntaxError } {
+    let i = n.to_u64()
+    if l.nodes[i].made { return }
+    l.nodes[i].made = true
+    let tag = short_tag(l, n)
+    if is_collection_tag(tag) {
+        l.waiting.push(n)
+        return
+    }
+    let _ = scalar(l, n, tag)?
+}
+
+priv fn scalar_text(l: Loader, n: u32) -> str fails { SyntaxError } {
+    let node = l.nodes[n.to_u64()]
+    if node.kind is .Map {
+        for k in 0..node.items.len() / 2 {
+            if l.nodes[node.items[k * 2].to_u64()].tag == "${YAML_TAG}value" { return scalar_text(l, node.items[k * 2 + 1])? }
+        }
+    }
+    if !(node.kind is .Scalar) { fail at_mark(node.start, "expected a scalar node, but found ${kind_name(l, n)}") }
+    node.text.clone()
+}
+
+/// The value of a node that is no collection.
+priv fn scalar(l: Loader, n: u32, tag: str) -> Value fails { SyntaxError } {
+    if !any_of(tag, ["null", "bool", "int", "float", "binary", "timestamp", "str"]) {
+        fail at_mark(l.nodes[n.to_u64()].start, "could not determine a constructor for the tag ${repr(l.nodes[n.to_u64()].tag)}")
+    }
+    let text = scalar_text(l, n)?
+    match tag {
+        "null" => .Null
+        "bool" => {
+            let low = text.lower()
+            if any_of(low, ["yes", "true", "on"]) { return .Bool(true) }
+            if any_of(low, ["no", "false", "off"]) { return .Bool(false) }
+            fail python_error(repr(low))
+        }
+        "int" => .Int(int_value(text)?)
+        "float" => .Float(float_value(text)?)
+        "binary" => .Other { kind: "bytes", shown: bytes_value(l, n, text)? }
+        "timestamp" => time_value(if l.nodes[n.to_u64()].kind is .Scalar { text } else { "" })?
+        _ => .Text(text)
+    }
+}
+
+/// Fills a collection.
+priv fn fill(mut l: Loader, n: u32) fails { SyntaxError } {
+    let i = n.to_u64()
+    let tag = short_tag(l, n)
+    let start = l.nodes[i].start
+    if tag == "map" || tag == "set" {
+        if !(l.nodes[i].kind is .Map) { fail at_mark(start, "expected a mapping node, but found ${kind_name(l, n)}") }
+        flatten(mut l, n)?
+        let items = l.nodes[i].items.clone()
+        for k in 0..items.len() / 2 {
+            let key = items[k * 2]
+            construct(mut l, key)?
+            if is_collection_tag(short_tag(l, key)) {
+                fail at_marks("while constructing a mapping", start, l.nodes[key.to_u64()].start, "found unhashable key")
+            }
+            construct(mut l, items[k * 2 + 1])?
+        }
+        return
+    }
+    if tag == "seq" {
+        if !(l.nodes[i].kind is .Seq) { fail at_mark(start, "expected a sequence node, but found ${kind_name(l, n)}") }
+        for x in l.nodes[i].items.clone() { construct(mut l, x)? }
+        return
+    }
+    let what = if tag == "omap" { "while constructing an ordered map" } else { "while constructing pairs" }
+    if !(l.nodes[i].kind is .Seq) { fail at_marks(what, start, start, "expected a sequence, but found ${kind_name(l, n)}") }
+    for x in l.nodes[i].items.clone() {
+        let place = l.nodes[x.to_u64()].start
+        if !(l.nodes[x.to_u64()].kind is .Map) { fail at_marks(what, start, place, "expected a mapping of length 1, but found ${kind_name(l, x)}") }
+        let pair = l.nodes[x.to_u64()].items.clone()
+        if pair.len() != 2 { fail at_marks(what, start, place, "expected a single mapping item, but found ${pair.len() / 2} items") }
+        construct(mut l, pair[0])?
+        construct(mut l, pair[1])?
+    }
+}
+
+/// Puts what `<<` keys point to before the mapping's own keys.
+priv fn flatten(mut l: Loader, n: u32) fails { SyntaxError } {
+    let i = n.to_u64()
+    if l.nodes[i].flat { return }
+    let own: Vec<u32> = []
+    // The last `<<` counts.
+    let merges: Vec<(str, u32)> = []
+    let items = l.nodes[i].items.clone()
+    for k in 0..items.len() / 2 {
+        let key = items[k * 2].to_u64()
+        if l.nodes[key].tag == "${YAML_TAG}value" { l.nodes[key].tag = "${YAML_TAG}str" }
+        if l.nodes[key].tag != "${YAML_TAG}merge" {
+            own.push(items[k * 2])
+            own.push(items[k * 2 + 1])
+            continue
+        }
+        let name = l.nodes[key].text.clone()
+        let known = false
+        for m in 0..merges.len() {
+            if merges[m].0 == name {
+                merges[m].1 = items[k * 2 + 1]
+                known = true
+            }
+        }
+        if !known { merges.push((name, items[k * 2 + 1])) }
+    }
+    if merges.len() == 0 {
+        l.nodes[i].flat = true
+        return
+    }
+    l.nodes[i].items = own.clone()
+    let start = l.nodes[i].start
+    let all: Vec<u32> = []
+    for m in merges {
+        let from = m.1
+        let place = l.nodes[from.to_u64()].start
+        match l.nodes[from.to_u64()].kind {
+            .Map => merge_items(mut l, from, mut all)?
+            .Seq => {
+                let list = l.nodes[from.to_u64()].items.clone()
+                for back in 0..list.len() {
+                    let x = list[list.len() - 1 - back]
+                    if !(l.nodes[x.to_u64()].kind is .Map) {
+                        fail at_marks("while constructing a mapping", start, l.nodes[x.to_u64()].start,
+                            "expected a mapping for merging, but found ${kind_name(l, x)}")
+                    }
+                    merge_items(mut l, x, mut all)?
+                }
+            }
+            .Scalar => fail at_marks("while constructing a mapping", start, place,
+                "expected a mapping or list of mappings for merging, but found scalar")
+        }
+    }
+    // The mapping can have pointed to itself, so read its keys again.
+    for x in l.nodes[i].items { all.push(x) }
+    l.nodes[i].items = all
+    l.nodes[i].flat = true
+}
+
+priv fn merge_items(mut l: Loader, from: u32, mut all: Vec<u32>) fails { SyntaxError } {
+    flatten(mut l, from)?
+    let items = l.nodes[from.to_u64()].items.clone()
+    for k in 0..items.len() / 2 {
+        let seen = false
+        for j in 0..all.len() / 2 { if all[j * 2] == items[k * 2] { seen = true } }
+        if seen { continue }
+        all.push(items[k * 2])
+        all.push(items[k * 2 + 1])
+    }
+}
+
+/// The finished value. A configuration is at most four levels deep, so anything below is left empty.
+priv fn to_value(l: Loader, n: u32, depth: u64) -> Value {
+    let node = l.nodes[n.to_u64()]
+    let tag = short_tag(l, n)
+    if tag == "set" { return .Other { kind: "set", shown: "{...}" } }
+    if tag == "map" {
+        let t = Table {}
+        if depth < 5 {
+            for k in 0..node.items.len() / 2 {
+                t.set_value(to_value(l, node.items[k * 2], depth + 1), to_value(l, node.items[k * 2 + 1], depth + 1))
+            }
+        }
+        return .Table(t)
+    }
+    if is_collection_tag(tag) {
+        let list: Vec<Value> = []
+        if depth < 5 {
+            for x in node.items { list.push(if tag == "seq" { to_value(l, x, depth + 1) } else { .Other { kind: "tuple", shown: "(...)" } }) }
+        }
+        return .List(list)
+    }
+    (try scalar(l, n, tag)).ok() ?? .Null
+}
+
+priv fn trim(t: [u8]) -> [u8] from { t } {
+    let a: u64 = 0
+    let b = t.len
+    while a < b && is_space(t[a]) { a += 1 }
+    while b > a && is_space(t[b - 1]) { b -= 1 }
+    t[a..b]
+}
+
+/// Larger numbers than any setting needs stop here.
+const HUGE: i64 = 1_000_000_000_000_000
+
+/// Python's `int(text, base)`.
+priv fn python_int(text: str, base: i64) -> i64 fails { SyntaxError } {
+    let v = trim(text)
+    let p = after_sign(v)
+    let mark: u8 = if base == 16 { 'x' } else if base == 8 { 'o' } else { 'b' }
+    if base != 10 && peek(v, p) == '0' && (peek(v, p + 1) | 32) == mark { p += 2 }
+    let ok = p < v.len
+    let n: i64 = 0
+    for c in v[p..] {
+        let d: i64 = if is_hex(c) { hex_value(c).to_i64() } else { 99 }
+        if d >= base { ok = false; break }
+        n = std.num.min(n * base + d, HUGE)
+    }
+    if !ok { fail python_error("invalid literal for int() with base $base: ${repr(text)}") }
+    if base == 10 && v.len - p > 4300 {
+        fail python_error("Exceeds the limit (4300 digits) for integer string conversion: value has ${v.len - p} digits; use sys.set_int_max_str_digits() to increase the limit")
+    }
+    if peek(v, 0) == '-' { -n } else { n }
+}
+
+/// The text without underscores and its sign.
+priv fn unsigned(text: str) -> (str, bool) fails { SyntaxError } {
+    let t = text.replace("_", "")
+    if t.len() == 0 { fail python_error("string index out of range") }
+    let minus = t.starts_with("-")
+    if minus || t.starts_with("+") { t = t[1..].clone() }
+    (t, minus)
+}
+
+priv fn int_value(text: str) -> i64 fails { SyntaxError } {
+    let part = unsigned(text)?
+    let t = part.0
+    if t.len() == 0 { fail python_error("string index out of range") }
+    let n: i64 = 0
+    if t == "0" { return 0 }
+    if t.starts_with("0b") { n = python_int(t[2..].clone(), 2)? }
+    else if t.starts_with("0x") { n = python_int(t[2..].clone(), 16)? }
+    else if t.starts_with("0") { n = python_int(t, 8)? }
+    else { for digits in t.split(":") { n = std.num.min(n, HUGE) * 60 + python_int(digits, 10)? } }
+    if part.1 { -n } else { n }
+}
+
+priv fn python_float(text: str) -> f64 fails { SyntaxError } {
+    let v = trim(text)
+    let low = std.text.from_utf8_lossy(v).lower()
+    let p = after_sign(low)
+    let rest = low[p..].clone()
+    let n: Option<f64> = .None
+    if rest == "inf" || rest == "infinity" { n = .Some(std.f64.INFINITY) }
+    else if rest == "nan" { n = .Some(std.f64.NAN) }
+    else if rest.len() > 0 {
+        let body = if rest.starts_with(".") { "0$rest" } else { rest.clone() }
+        body = body.replace(".e", ".0e")
+        if body.ends_with(".") && rest.len() > 1 { body = "${body}0" }
+        n = (try std.num.parse_f64(body)).ok()
+    }
+    let .Some(x) = n else { fail python_error("could not convert string to float: ${repr(text)}") }
+    if low.starts_with("-") { -x } else { x }
+}
+
+priv fn float_value(text: str) -> f64 fails { SyntaxError } {
+    let part = unsigned(text.lower())?
+    let t = part.0
+    let n: f64 = 0.0
+    if t == ".inf" { n = std.f64.INFINITY }
+    else if t == ".nan" { return std.f64.NAN }
+    else { for digits in t.split(":") { n = n * 60.0 + python_float(digits)? } }
+    if part.1 { -n } else { n }
+}
+
+/// Bytes, as Python prints them. Only their being valid matters here.
+priv fn bytes_value(l: Loader, n: u32, text: str) -> str fails { SyntaxError } {
+    let start = l.nodes[n.to_u64()].start
+    let count: u64 = 0
+    let pads: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let code = c.to_u64()
+        if code >= 128 {
+            let hex = std.bytes.Bytes.new()
+            if code < 256 { hex.push_hex(code, 2, .Lower) } else if code < 0x10000 { hex.push_hex(code, 4, .Lower) } else { hex.push_hex(code, 8, .Lower) }
+            let sign = if code < 256 { "x" } else if code < 0x10000 { "u" } else { "U" }
+            fail at_mark(start, "failed to convert base64 data into ascii: 'ascii' codec can't encode character '\\$sign${std.text.from_utf8_lossy(hex.view_of())}' in position $at: ordinal not in range(128)")
+        }
+        at += 1
+        let b = code.to_u8()
+        if b == '=' {
+            if count % 4 >= 2 { pads += 1 }
+            if count % 4 >= 2 && count % 4 + pads >= 4 {
+                count = 0
+                pads = 0
+            }
+            continue
+        }
+        if is_letter(b.to_u32()) || is_digit(b) || b == '+' || b == '/' {
+            pads = 0
+            count += 1
+        }
+    }
+    if count % 4 == 1 {
+        fail at_mark(start, "failed to decode base64 data: Invalid base64-encoded string: number of data characters ($count) cannot be 1 more than a multiple of 4")
+    }
+    if count % 4 != 0 { fail at_mark(start, "failed to decode base64 data: Incorrect padding") }
+    "b'...'"
+}
+
+priv fn pad_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn time_value(text: str) -> Value fails { SyntaxError } {
+    let v: [u8] = if text.ends_with("\n") { text[..text.len() - 1].clone() } else { text.clone() }
+    if !is_time(v) && !is_short_date(v) { fail python_error("'NoneType' object has no attribute 'groupdict'") }
+    let n: Vec<u64> = []
+    let p: u64 = 0
+    // Year, month, day, hour, minute, second.
+    while p < v.len && n.len() < 6 {
+        let q = digits(v, p, 10, false)
+        if q == p { p += 1; continue }
+        n.push(std.num.parse_u64(std.text.from_utf8_lossy(v[p..q])) ?? 0)
+        p = q
+    }
+    if n[0] == 0 { fail python_error("year must be in 1..9999, not 0") }
+    if n[1] < 1 || n[1] > 12 { fail python_error("month must be in 1..12, not ${n[1]}") }
+    let leap = n[0] % 4 == 0 && (n[0] % 100 != 0 || n[0] % 400 == 0)
+    let last: u64 = if n[1] == 2 { if leap { 29 } else { 28 } } else if n[1] == 4 || n[1] == 6 || n[1] == 9 || n[1] == 11 { 30 } else { 31 }
+    let date = "${text[..4]}-${pad_two(n[1])}-${pad_two(n[2])}"
+    let bad_day = n[2] < 1 || n[2] > last
+    let day_error = "day ${n[2]} must be in range 1..$last for month ${n[1]} in year ${n[0]}"
+    if n.len() < 6 {
+        if bad_day { fail python_error(day_error) }
+        return .Other { kind: "datetime.date", shown: date }
+    }
+    let fraction = ""
+    if peek(v, p) == '.' {
+        let q = digits(v, p + 1, 10, false)
+        let six = "${std.text.from_utf8_lossy(v[p + 1..q])}000000"
+        if q > p + 1 && six[..6] != "000000" { fraction = ".${six[..6]}" }
+        p = q
+    }
+    while peek(v, p) == ' ' || peek(v, p) == '\t' { p += 1 }
+    let zone = ""
+    if peek(v, p) == 'Z' { zone = "+00:00" }
+    if peek(v, p) == '+' || peek(v, p) == '-' {
+        let q = digits(v, p + 1, 10, false)
+        let hours = std.num.parse_u64(std.text.from_utf8_lossy(v[p + 1..q])) ?? 0
+        let minutes: u64 = if q + 3 <= v.len { std.num.parse_u64(std.text.from_utf8_lossy(v[q + 1..q + 3])) ?? 0 } else { 0 }
+        let total = hours * 60 + minutes
+        let minus = v[p] == '-'
+        if total >= 1440 {
+            let days = (total / 1440).to_i64()
+            let seconds = total % 1440 * 60
+            if minus {
+                days = -days
+                if seconds > 0 { days -= 1; seconds = 86400 - seconds }
+            }
+            let rest = if seconds > 0 { ", seconds=$seconds" } else { "" }
+            fail python_error("offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24), not datetime.timedelta(days=$days$rest)")
+        }
+        zone = "${if minus && total > 0 { "-" } else { "+" }}${pad_two(total / 60)}:${pad_two(total % 60)}"
+    }
+    if bad_day { fail python_error(day_error) }
+    if n[3] > 23 { fail python_error("hour must be in 0..23, not ${n[3]}") }
+    if n[4] > 59 { fail python_error("minute must be in 0..59, not ${n[4]}") }
+    if n[5] > 59 { fail python_error("second must be in 0..59, not ${n[5]}") }
+    .Other { kind: "datetime.datetime", shown: "$date ${pad_two(n[3])}:${pad_two(n[4])}:${pad_two(n[5])}$fraction$zone" }
+}
+
+/// `2001-1-4`: a date once tagged, though not by itself.
+priv fn is_short_date(v: [u8]) -> bool {
+    if digits(v, 0, 10, false) != 4 || peek(v, 4) != '-' { return false }
+    let month = digits(v, 5, 10, false)
+    if month == 5 || month > 7 || peek(v, month) != '-' { return false }
+    let day = digits(v, month + 1, 10, false)
+    day > month + 1 && day <= month + 3 && day == v.len
+}
+
+priv fn loaded(text: str) -> str {
+    try { show_plain(load(text)?) } catch { SyntaxError { problem, .. } => problem }
+}
+
+test "values are made like PyYAML's" {
+    assert loaded("-0x10") == "-16"
+    assert loaded("017") == "15"
+    assert loaded("1:30") == "90"
+    assert loaded("! 12") == "12"
+    assert loaded("!!str 12") == "12"
+    assert loaded("!!int foo") == "invalid literal for int() with base 10: 'foo'"
+    assert loaded("2001-02-30") == "day 30 must be in range 1..28 for month 2 in year 2001"
+}
+
+test "merge keys come before a mapping's own keys" {
+    let v = load("a: &a {x: 1, y: 2}\nb: &b {y: 3, z: 4}\nc: {<<: [*a, *b], z: 5}\n")?
+    let .Table(root) = v else { assert false; return }
+    let .Table(t) = root.entries[2].value else { assert false; return }
+    let shown = ""
+    for e in t.entries { shown = "$shown${e.key}=${show_plain(e.value)} " }
+    assert shown == "y=2 z=5 x=1 "
+}

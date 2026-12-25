@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Values of a configuration file, read by YAML 1.1 rules.
+namespace yamllint
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    /// Dates, bytes and sets: valid YAML, never a valid setting.
+    Other { kind: str, shown: str }
+    Text(str)
+    List(Vec<Value>)
+    Table(Table)
+}
+
+pub struct Entry {
+    pub key: str
+    pub value: Value
+    /// What Python compares keys by: `1`, `1.0` and `true` are one key.
+    pub same: str
+}
+
+/// A mapping that keeps its order.
+pub struct Table { pub entries: Vec<Entry> = [] }
+
+priv fn text_key(key: str) -> str { "s$key" }
+
+priv fn same_key(v: Value) -> str {
+    match v {
+        .Text(t) => text_key(t)
+        .Null => "0"
+        .Bool(b) => if b { "n1.0" } else { "n0.0" }
+        .Int(n) => "n${show_plain(.Float(n.to_f64()))}"
+        .Float(_) => "n${show_plain(v)}"
+        .Other { shown, .. } => "o$shown"
+        .List(_) | .Table(_) => "c"
+    }
+}
+
+/// Finds an entry whose key is this text.
+pub fn Table.find(t: Table, key: str) -> Option<u64> { t.find_same(text_key(key)) }
+
+pub fn Table.find_same(t: Table, same: str) -> Option<u64> {
+    for i in 0..t.entries.len() { if t.entries[i].same == same { return .Some(i) } }
+    .None
+}
+
+pub fn Table.set(mut t: Table, key: str, move value: Value) { t.set_value(.Text(key.clone()), value) }
+
+pub fn Table.set_value(mut t: Table, key: Value, move value: Value) {
+    let same = same_key(key)
+    if t.find_same(same) is .Some(i) { t.entries[i].value = value }
+    else { t.entries.push(Entry { key: show_plain(key), value, same }) }
+}
+
+/// Takes over an entry of another table.
+pub fn Table.set_entry(mut t: Table, move e: Entry) {
+    if t.find_same(e.same) is .Some(i) { t.entries[i].value = e.value.clone() } else { t.entries.push(e) }
+}
+
+pub fn Table.has(t: Table, key: str) -> bool { t.find(key).is_some() }
+
+@derive(Copy, Eq)
+pub enum Tag { Text, Bool, Int, Float, Null, Merge, Time, Default }
+
+/// What a plain scalar means in YAML 1.1.
+pub fn resolve(text: [u8]) -> Tag {
+    if text.len == 0 { return .Null }
+    // Python's `$` also matches before a final newline.
+    let v = if text.len > 1 && text[text.len - 1] == '\n' { text[..text.len - 1] } else { text }
+    let c = v[0]
+    if c == '~' && v.len == 1 { return .Null }
+    if c == '=' && v.len == 1 { return .Default }
+    if v.len <= 5 && c >= 'A' {
+        if any_of(v, ["yes", "Yes", "YES", "no", "No", "NO", "true", "True", "TRUE", "false", "False", "FALSE",
+            "on", "On", "ON", "off", "Off", "OFF"]) { return .Bool }
+        if any_of(v, ["null", "Null", "NULL"]) { return .Null }
+        return .Text
+    }
+    if v.eq(b"<<") { return .Merge }
+    if !((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') { return .Text }
+    if is_float(v) { return .Float }
+    if is_int(v) { return .Int }
+    if is_time(v) { return .Time }
+    .Text
+}
+
+priv fn any_of(v: [u8], words: [str]) -> bool {
+    for w in words { if v.eq(w) { return true } }
+    false
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Skips digits below `base` and, if allowed, underscores.
+priv fn digits(v: [u8], from: u64, base: u8, underscores: bool) -> u64 {
+    let p = from
+    while p < v.len && ((v[p] >= '0' && v[p] < '0' + base) || (underscores && v[p] == '_')) { p += 1 }
+    p
+}
+
+priv fn after_sign(v: [u8]) -> u64 { if peek(v, 0) == '-' || peek(v, 0) == '+' { 1 } else { 0 } }
+
+/// Skips `:59` groups.
+priv fn sixties(v: [u8], from: u64) -> u64 {
+    let p = from
+    while peek(v, p) == ':' && is_digit(peek(v, p + 1)) {
+        if is_digit(peek(v, p + 2)) {
+            if v[p + 1] > '5' { return p }
+            p += 3
+        } else { p += 2 }
+    }
+    p
+}
+
+priv fn is_float(v: [u8]) -> bool {
+    let p = after_sign(v)
+    let rest = v[p..]
+    if any_of(rest, [".inf", ".Inf", ".INF"]) || (p == 0 && any_of(v, [".nan", ".NaN", ".NAN"])) { return true }
+    if is_digit(peek(v, p)) {
+        p = digits(v, p, 10, true)
+        let q = sixties(v, p)
+        if q > p { return peek(v, q) == '.' && digits(v, q + 1, 10, true) == v.len }
+        if peek(v, p) != '.' { return false }
+        p = digits(v, p + 1, 10, true)
+    } else {
+        if p > 0 || peek(v, 0) != '.' || !is_digit(peek(v, 1)) { return false }
+        p = digits(v, 1, 10, true)
+    }
+    if p < v.len && (v[p] == 'e' || v[p] == 'E') {
+        if peek(v, p + 1) != '-' && peek(v, p + 1) != '+' { return false }
+        let q = digits(v, p + 2, 10, false)
+        return q > p + 2 && q == v.len
+    }
+    p == v.len
+}
+
+priv fn is_int(v: [u8]) -> bool {
+    let p = after_sign(v)
+    let c = peek(v, p)
+    if !is_digit(c) { return false }
+    if c != '0' { return sixties(v, digits(v, p, 10, true)) == v.len }
+    if p + 1 == v.len { return true }
+    let from = p + 1
+    if v[from] == 'x' {
+        for d in v[from + 1..] { if !is_hex(d) && d != '_' { return false } }
+        return v.len > from + 1
+    }
+    if v[from] == 'b' { return v.len > from + 1 && digits(v, from + 1, 2, true) == v.len }
+    if v[from] == 'o' { from += 1 }
+    v.len > from && digits(v, from, 8, true) == v.len
+}
+
+priv fn is_time(v: [u8]) -> bool {
+    if digits(v, 0, 10, false) != 4 || peek(v, 4) != '-' { return false }
+    let month = digits(v, 5, 10, false)
+    if month == 5 || month > 7 || peek(v, month) != '-' { return false }
+    let day = digits(v, month + 1, 10, false)
+    if day == month + 1 || day > month + 3 { return false }
+    if day == v.len { return month == 7 && day == 10 }
+    let p = day
+    if v[p] == 'T' || v[p] == 't' { p += 1 } else {
+        while peek(v, p) == ' ' || peek(v, p) == '\t' { p += 1 }
+        if p == day { return false }
+    }
+    let hour = digits(v, p, 10, false)
+    if hour == p || hour > p + 2 || peek(v, hour) != ':' { return false }
+    if digits(v, hour + 1, 10, false) != hour + 3 || peek(v, hour + 3) != ':' || digits(v, hour + 4, 10, false) != hour + 6 { return false }
+    p = hour + 6
+    if peek(v, p) == '.' { p = digits(v, p + 1, 10, false) }
+    if p == v.len { return true }
+    while peek(v, p) == ' ' || peek(v, p) == '\t' { p += 1 }
+    if peek(v, p) == 'Z' { return p + 1 == v.len }
+    if peek(v, p) != '-' && peek(v, p) != '+' { return false }
+    let zone = digits(v, p + 1, 10, false)
+    if zone == p + 1 || zone > p + 3 { return false }
+    zone == v.len || (v[zone] == ':' && digits(v, zone + 1, 10, false) == zone + 3 && zone + 3 == v.len)
+}
+
+/// How Python's `str` prints a value.
+pub fn show_plain(v: Value) -> str {
+    match v {
+        .Null => "None"
+        .Bool(b) => if b { "True" } else { "False" }
+        .Int(n) => "$n"
+        .Float(f) => {
+            if f != f { return "nan" }
+            if f - f != 0.0 { return if f > 0.0 { "inf" } else { "-inf" } }
+            let out = ""
+            out.push_f64_shortest(f)
+            if out.contains(".") || out.contains("e") || out.contains("n") { out } else { "$out.0" }
+        }
+        .Other { shown, .. } => shown.clone()
+        .Text(s) => s.clone()
+        .List(_) => "[...]"
+        .Table(_) => "{...}"
+    }
+}
+
+/// The name of a value's type in Python.
+pub fn type_name(v: Value) -> str {
+    match v {
+        .Null => "NoneType"
+        .Bool(_) => "bool"
+        .Int(_) => "int"
+        .Float(_) => "float"
+        .Other { kind, .. } => kind.clone()
+        .Text(_) => "str"
+        .List(_) => "list"
+        .Table(_) => "dict"
+    }
+}
+
+test "plain scalars resolve like PyYAML" {
+    for t in ["1.5", "-1.", "1_0.0e+3", ".5", ".inf", "-.INF", ".nan", "1:30.5"] { assert resolve(t) is .Float }
+    for t in ["0", "-12", "0x1F", "0b11", "017", "0o17", "1:30:59", "1_000", "+3"] { assert resolve(t) is .Int }
+    for t in ["2001-12-14", "2001-12-14t21:59:43.10-05:00", "2001-1-4 1:59:43"] { assert resolve(t) is .Time }
+    for t in ["1e3", "-.nan", "+.5", "09", "1:60", "1.2.3", "2001-1-1", "yEs", "-", ".", "0x", "a"] { assert resolve(t) is .Text }
+    for t in ["", "~", "null"] { assert resolve(t) is .Null }
+}

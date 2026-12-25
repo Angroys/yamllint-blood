@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// tests/cases.json holds the sources, settings and results of yamllint's own rule tests.
+
+namespace yamllint
+
+@derive(std.Json)
+priv struct Case {
+    name: str
+    source: str
+    config: str
+    expected: Vec<str>
+}
+
+/// Every problem of `text`, as `line:column: [level] message (rule)`.
+priv fn reports(text: str, config: str, path: str) -> Vec<str> needs { std.sys.Fs, LocaleSys } fails { BadConfig, Crash } {
+    let conf = config_from(config, .None)?
+    set_locale(conf.locale ?? "C")?
+    let out: Vec<str> = []
+    for p in lint(std.bytes.of_str(text), conf, path).0 {
+        let level = if p.warning { "warning" } else { "error" }
+        let rule = if p.rule is .Syntax { "" } else { " (${rule_name(p.rule)})" }
+        out.push("${p.line}:${p.col}: [$level] ${p.text}$rule")
+    }
+    out
+}
+
+test "yamllint's own rule tests" {
+    provide { std.sys.SystemFs, LocaleSys } {
+        let cases = std.json.decode<Vec<Case>>(std.sys.Fs.read_text("tests/cases.json")?)?
+        assert cases.len() > 1000
+        for c in cases {
+            // yamllint's test sets the locale itself.
+            let locale = if c.name.contains("test_locale_") { "\nlocale: en_US.UTF-8\n" } else { "" }
+            let got = reports(c.source, "${c.config}$locale", "")?
+            std.test.assert_eq(c.name, std.text.join(got, "\n"), std.text.join(c.expected, "\n"))
+        }
+    }
+}
+
+priv fn refusal(config: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = config_from(config, .None)?
+        "accepted"
+    } catch { BadConfig { why } | Crash { why } => why }
+}
+
+test "bad settings are refused with yamllint's messages" {
+    provide { std.sys.MemFs, LocaleSys } {
+        assert refusal("[]") == "invalid config: not a mapping"
+        assert refusal("rules:") == "invalid config: rules should be a mapping"
+        assert refusal("rules: {zz: enable}") == "invalid config: no such rule: \"zz\""
+        assert refusal("rules: {colons: x}") == "invalid config: rule \"colons\": should be either \"enable\", \"disable\" or a mapping"
+        assert refusal("rules: {colons: {level: x}}") == "invalid config: level should be \"error\" or \"warning\""
+        assert refusal("rules: {colons: {max: 1}}") == "invalid config: unknown option \"max\" for rule \"colons\""
+        assert refusal("rules: {colons: {max-spaces-after: a}}") == "invalid config: option \"max-spaces-after\" of \"colons\" should be int"
+        assert refusal("rules: {braces: {forbid: x}}") == "invalid config: option \"forbid\" of \"braces\" should be in (<class 'bool'>, 'non-empty')"
+        assert refusal("ignore: 3") == "invalid config: ignore should contain file patterns"
+        assert refusal("rules: {quoted-strings: {extra-allowed: [a]}}")
+            == "invalid config: quoted-strings: cannot use both \"required: true\" and \"extra-allowed\""
+        assert refusal("extends: relaxed") == "accepted"
+    }
+}
+
+test "a configuration builds on another file" {
+    provide { std.sys.MemFs, LocaleSys } {
+        std.sys.write_text("base.yaml", "extends: default\nrules:\n  colons: disable\n  line-length: {max: 10}\n")?
+        std.sys.write_text("skip", "# comment\n/gen\n")?
+        let own = "extends: ./base.yaml\nrules:\n  line-length: {level: warning}\n  document-start: disable\n"
+        assert reports("a:   b\nkey: 1 2 3 4\n", own, "x.yaml")? == ["2:11: [warning] line too long (12 > 10 characters) (line-length)"]
+        let conf = config_from("ignore-from-file: skip\nyaml-files: ['*.txt']\n", .None)?
+        assert is_matched(conf.ignore, "gen/a.yaml")
+        assert !is_matched(conf.ignore, "a/gen/a.yaml")
+        assert is_matched(conf.yaml_files, "b.txt")
+        assert !is_matched(conf.yaml_files, "b.yaml")
+    }
+}
+
+test "a rule can skip files" {
+    provide { std.sys.MemFs, LocaleSys } {
+        let own = "rules:\n  trailing-spaces:\n    ignore: |\n      gen/\n      *.yml\n"
+        assert reports("a: 1 \n", own, "gen/a.yaml")?.len() == 0
+        assert reports("a: 1 \n", own, "a.yml")?.len() == 0
+        assert reports("a: 1 \n", own, "a.yaml")?.len() == 1
+    }
+}
+
+priv fn print(p: Problem, style: Style) -> str {
+    let out = std.bytes.Bytes.new()
+    show(mut out, p, "f.yaml", style)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "formats" {
+    let p = Problem { line: 3, col: 14, rule: .Colons, warning: true, text: "too many" }
+    let e = Problem { line: 1, col: 2, rule: .Syntax, warning: false, text: "syntax error: x (syntax)" }
+    assert print(p, .Standard) == "  3:14      warning  too many  (colons)\n"
+    assert print(e, .Standard) == "  1:2       error    syntax error: x (syntax)\n"
+    assert print(p, .Parsable) == "f.yaml:3:14: [warning] too many (colons)\n"
+    assert print(p, .Github) == "::warning file=f.yaml,line=3,col=14::3:14 [colons] too many\n"
+    assert print(p, .Colored) == "  \x1b[2m3:14\x1b[0m      \x1b[33mwarning\x1b[0m  too many  \x1b[2m(colons)\x1b[0m\n"
+}
+
+priv fn exit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, LocaleSys }
+    fails { Misuse, BadConfig, Unreadable, Crash, std.sys.IoError } { run(parse_options(args)?)? }
+
+test "exit codes and folders" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, LocaleSys } {
+        std.sys.Fs.make_dir_all("d/sub")?
+        std.sys.write_text("d/ok.yaml", "---\na: 1\n")?
+        std.sys.write_text("d/warn.yml", "a: 1\n")?
+        std.sys.write_text("d/sub/bad.yaml", "---\na: 1 \n")?
+        std.sys.write_text("d/sub/bad.txt", "a:\tb: c")?
+        assert exit(["d/ok.yaml"])? == 0
+        assert exit(["d/warn.yml"])? == 0
+        assert exit(["-s", "d/warn.yml"])? == 2
+        assert exit(["d"])? == 1
+        let missing = try { let _ = exit(["nope.yaml"])?; "" } catch { Unreadable { why } => why, _ => ? }
+        assert missing == "[Errno 2] No such file or directory: 'nope.yaml'"
+    }
+}
