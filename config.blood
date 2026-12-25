@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The presets, options and messages follow yamllint, Copyright (C) 2016 Adrien Vergé.
+
+/// Configuration: presets, files, and what each rule accepts.
+namespace yamllint
+
+const DEFAULT_PRESET: str = """
+---
+
+yaml-files:
+  - '*.yaml'
+  - '*.yml'
+  - '.yamllint'
+
+rules:
+  anchors: enable
+  braces: enable
+  brackets: enable
+  colons: enable
+  commas: enable
+  comments:
+    level: warning
+  comments-indentation:
+    level: warning
+  document-end: disable
+  document-start:
+    level: warning
+  empty-lines: enable
+  empty-values: disable
+  float-values: disable
+  hyphens: enable
+  indentation: enable
+  key-duplicates: enable
+  key-ordering: disable
+  line-length: enable
+  new-line-at-end-of-file: enable
+  new-lines: enable
+  octal-values: disable
+  quoted-strings: disable
+  trailing-spaces: enable
+  truthy:
+    level: warning
+"""
+
+const RELAXED_PRESET: str = """
+---
+
+extends: default
+
+rules:
+  braces:
+    level: warning
+    max-spaces-inside: 1
+  brackets:
+    level: warning
+    max-spaces-inside: 1
+  colons:
+    level: warning
+  commas:
+    level: warning
+  comments: disable
+  comments-indentation: disable
+  document-start: disable
+  empty-lines:
+    level: warning
+  hyphens:
+    level: warning
+  indentation:
+    level: warning
+    indent-sequences: consistent
+  line-length:
+    level: warning
+    allow-non-breakable-inline-mappings: true
+  truthy: disable
+"""
+
+@derive(Copy, Eq)
+pub enum RuleId {
+    Anchors
+    Braces
+    Brackets
+    Colons
+    Commas
+    Comments
+    CommentsIndentation
+    DocumentEnd
+    DocumentStart
+    EmptyLines
+    EmptyValues
+    FloatValues
+    Hyphens
+    Indentation
+    KeyDuplicates
+    KeyOrdering
+    LineLength
+    FinalNewline
+    NewLines
+    OctalValues
+    QuotedStrings
+    TrailingSpaces
+    Truthy
+    /// Not a rule: the text is not valid YAML.
+    Syntax
+}
+
+const RULES: [(str, RuleId); 23] = [
+    ("anchors", .Anchors), ("braces", .Braces), ("brackets", .Brackets), ("colons", .Colons), ("commas", .Commas),
+    ("comments", .Comments), ("comments-indentation", .CommentsIndentation), ("document-end", .DocumentEnd),
+    ("document-start", .DocumentStart), ("empty-lines", .EmptyLines), ("empty-values", .EmptyValues),
+    ("float-values", .FloatValues), ("hyphens", .Hyphens), ("indentation", .Indentation),
+    ("key-duplicates", .KeyDuplicates), ("key-ordering", .KeyOrdering), ("line-length", .LineLength),
+    ("new-line-at-end-of-file", .FinalNewline), ("new-lines", .NewLines), ("octal-values", .OctalValues),
+    ("quoted-strings", .QuotedStrings), ("trailing-spaces", .TrailingSpaces), ("truthy", .Truthy),
+]
+
+pub fn rule_name(id: RuleId) -> str {
+    for r in RULES { if r.1 == id { return r.0.clone() } }
+    ""
+}
+
+pub fn rule_named(name: str) -> Option<RuleId> {
+    for r in RULES { if r.0 == name { return .Some(r.1) } }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum Want { Flag, Number, Choice, Texts }
+
+priv struct Option_ {
+    key: str
+    want: Want
+    /// Accepted words; none for a list means any text.
+    words: Vec<str> = []
+    flags: bool = false
+    numbers: bool = false
+    /// The accepted values as Python prints them.
+    shown: str = ""
+    preset: Value
+}
+
+priv fn flag(key: str, on: bool) -> Option_ { Option_ { key: key.clone(), want: .Flag, preset: .Bool(on) } }
+
+priv fn number(key: str, n: i64) -> Option_ { Option_ { key: key.clone(), want: .Number, preset: .Int(n) } }
+
+priv fn spacing() -> Vec<Option_> {
+    [
+        Option_ { key: "forbid", want: .Choice, words: ["non-empty"], flags: true, shown: "(<class 'bool'>, 'non-empty')", preset: .Bool(false) },
+        number("min-spaces-inside", 0), number("max-spaces-inside", 0),
+        number("min-spaces-inside-empty", -1), number("max-spaces-inside-empty", -1),
+    ]
+}
+
+priv fn options_of(id: RuleId) -> Vec<Option_> {
+    match id {
+        .Anchors => [flag("forbid-undeclared-aliases", true), flag("forbid-duplicated-anchors", false), flag("forbid-unused-anchors", false)]
+        .Braces | .Brackets => spacing()
+        .Colons => [number("max-spaces-before", 0), number("max-spaces-after", 1)]
+        .Commas => [number("max-spaces-before", 0), number("min-spaces-after", 1), number("max-spaces-after", 1)]
+        .Comments => [flag("require-starting-space", true), flag("ignore-shebangs", true), number("min-spaces-from-content", 2)]
+        .DocumentEnd | .DocumentStart => [flag("present", true)]
+        .EmptyLines => [number("max", 2), number("max-start", 0), number("max-end", 0)]
+        .EmptyValues => [flag("forbid-in-block-mappings", true), flag("forbid-in-flow-mappings", true), flag("forbid-in-block-sequences", true)]
+        .FloatValues => [flag("require-numeral-before-decimal", false), flag("forbid-scientific-notation", false),
+            flag("forbid-nan", false), flag("forbid-inf", false)]
+        .Hyphens => [number("max-spaces-after", 1)]
+        .Indentation => [
+            Option_ { key: "spaces", want: .Choice, words: ["consistent"], numbers: true, shown: "(<class 'int'>, 'consistent')", preset: .Text("consistent") },
+            Option_ { key: "indent-sequences", want: .Choice, words: ["whatever", "consistent"], flags: true,
+                shown: "(<class 'bool'>, 'whatever', 'consistent')", preset: .Bool(true) },
+            flag("check-multi-line-strings", false),
+        ]
+        .KeyDuplicates => [flag("forbid-duplicated-merge-keys", false)]
+        .KeyOrdering => [Option_ { key: "ignored-keys", want: .Texts, shown: "[<class 'str'>]", preset: .List([]) }]
+        .LineLength => [number("max", 80), flag("allow-non-breakable-words", true), flag("allow-non-breakable-inline-mappings", false)]
+        .NewLines => [Option_ { key: "type", want: .Choice, words: ["unix", "dos", "platform"], shown: "('unix', 'dos', 'platform')", preset: .Text("unix") }]
+        .OctalValues => [flag("forbid-implicit-octal", true), flag("forbid-explicit-octal", true)]
+        .QuotedStrings => [
+            Option_ { key: "quote-type", want: .Choice, words: ["any", "single", "double", "consistent"],
+                shown: "('any', 'single', 'double', 'consistent')", preset: .Text("any") },
+            Option_ { key: "required", want: .Choice, words: ["only-when-needed"], flags: true, shown: "(True, False, 'only-when-needed')", preset: .Bool(true) },
+            Option_ { key: "extra-required", want: .Texts, shown: "[<class 'str'>]", preset: .List([]) },
+            Option_ { key: "extra-allowed", want: .Texts, shown: "[<class 'str'>]", preset: .List([]) },
+            flag("allow-quoted-quotes", false), flag("check-keys", false),
+        ]
+        .Truthy => [
+            Option_ {
+                key: "allowed-values", want: .Texts,
+                words: ["YES", "Yes", "yes", "NO", "No", "no", "TRUE", "True", "true", "FALSE", "False", "false",
+                    "ON", "On", "on", "OFF", "Off", "off"],
+                shown: "['YES', 'Yes', 'yes', 'NO', 'No', 'no', 'TRUE', 'True', 'true', 'FALSE', 'False', 'false', 'ON', 'On', 'on', 'OFF', 'Off', 'off']",
+                preset: .List([.Text("true"), .Text("false")])
+            },
+            flag("check-keys", true),
+        ]
+        .CommentsIndentation | .FinalNewline | .TrailingSpaces | .Syntax => []
+    }
+}
+
+/// Limits on spaces inside brackets or braces.
+@derive(Copy)
+pub struct Inside {
+    pub forbid: bool = false
+    pub forbid_filled: bool = false
+    pub least: i64 = 0
+    pub most: i64 = 0
+    pub least_empty: i64 = -1
+    pub most_empty: i64 = -1
+}
+
+@derive(Copy, Eq)
+pub enum Sequences { Indented, Flat, Either, Consistent }
+
+@derive(Copy, Eq)
+pub enum Quotes { Any, Single, Double, Consistent }
+
+@derive(Copy, Eq)
+pub enum Need {
+    Always
+    Never
+    WhenNeeded
+    /// `required` was the number 0 or 1, which passes the check but means nothing.
+    Unclear
+}
+
+/// An expression of the user. A wrong one only matters once a rule needs it.
+pub enum Matcher { Ready(Regex), Wrong(str) }
+
+/// Every option of every rule, ready to use.
+pub struct Settings {
+    pub undeclared_aliases: bool = false
+    pub duplicated_anchors: bool = false
+    pub unused_anchors: bool = false
+    pub braces: Inside = Inside {}
+    pub brackets: Inside = Inside {}
+    pub colon_before: i64 = 0
+    pub colon_after: i64 = 0
+    pub comma_before: i64 = 0
+    pub comma_after_least: i64 = 0
+    pub comma_after: i64 = 0
+    pub comment_space: bool = false
+    pub shebangs: bool = false
+    pub comment_distance: i64 = 0
+    pub comment_distance_shown: str = ""
+    pub end_present: bool = false
+    pub start_present: bool = false
+    pub empty_max: i64 = 0
+    pub empty_max_shown: str = ""
+    pub empty_start: i64 = 0
+    pub empty_start_shown: str = ""
+    pub empty_end: i64 = 0
+    pub empty_end_shown: str = ""
+    pub empty_block: bool = false
+    pub empty_flow: bool = false
+    pub empty_sequence: bool = false
+    pub float_numeral: bool = false
+    pub float_scientific: bool = false
+    pub float_nan: bool = false
+    pub float_inf: bool = false
+    pub hyphen_after: i64 = 0
+    /// Indentation step; `.None` takes the first one found.
+    pub spaces: Option<i64> = Option.None
+    pub sequences: Sequences = Sequences.Indented
+    pub multi_line: bool = false
+    pub merge_keys: bool = false
+    pub unordered_keys: Vec<Matcher> = []
+    pub length: i64 = 0
+    pub length_shown: str = ""
+    pub long_words: bool = false
+    pub long_mappings: bool = false
+    pub dos: bool = false
+    pub octal_implicit: bool = false
+    pub octal_explicit: bool = false
+    pub quotes: Quotes = Quotes.Any
+    pub quotes_need: Need = Need.Always
+    pub quotes_required: Vec<Matcher> = []
+    pub quotes_allowed: Vec<Matcher> = []
+    pub quoted_quotes: bool = false
+    pub quoted_keys: bool = false
+    pub truthy_allowed: Vec<str> = []
+    pub truthy_keys: bool = false
+}
+
+pub struct Rule {
+    pub id: RuleId
+    pub warning: bool
+    pub ignore: Vec<Pattern>
+}
+
+pub struct Config {
+    /// Enabled rules, in the order the configuration names them.
+    pub rules: Vec<Rule>
+    pub settings: Settings
+    pub ignore: Vec<Pattern>
+    pub yaml_files: Vec<Pattern>
+    /// The locale that sorts keys; `.None` sorts by character.
+    pub locale: Option<str>
+}
+
+pub struct BadConfig { pub why: str }
+
+priv fn bad(move why: str) -> BadConfig { BadConfig { why: "invalid config: $why" } }
+
+/// A configuration before its rules are compiled.
+priv struct Draft {
+    rules: Table
+    ignore: Vec<str> = []
+    yaml_files: Vec<str> = ["*.yaml", "*.yml", ".yamllint"]
+    locale: Option<str> = Option.None
+}
+
+/// How to read the files of a configuration.
+priv struct Source {
+    /// YAMLLINT_FILE_ENCODING.
+    encoding: Option<str>
+    depth: u64 = 0
+}
+
+/// Configuration from YAML text.
+pub fn config_from(text: str, encoding: Option<str>) -> Config needs { std.sys.Fs } fails { BadConfig, Crash } {
+    compile(draft(text, Source { encoding: encoding.clone() })?)?
+}
+
+/// Configuration from a file.
+pub fn config_file(path: str, encoding: Option<str>) -> Config needs { std.sys.Fs } fails { BadConfig, Crash } {
+    compile(draft(read_text(path, encoding)?, Source { encoding: encoding.clone() })?)?
+}
+
+/// The name of Python's exception and its text for a file that cannot be opened.
+priv fn os_error(kind: std.sys.IoKind, path: str) -> (str, str) {
+    let known: (str, u64) = match kind {
+        .NotFound => ("FileNotFoundError", 2)
+        .Denied => ("PermissionError", 13)
+        .NotDir => ("NotADirectoryError", 20)
+        .IsDir => ("IsADirectoryError", 21)
+        .Invalid => ("OSError", 22)
+        .Other { code } => ("OSError", code.to_u64())
+        _ => ("OSError", 5)
+    }
+    (known.0, "[Errno ${known.1}] ${kind.message()}: ${repr(path)}")
+}
+
+priv fn read_text(path: str, encoding: Option<str>) -> str needs { std.sys.Fs } fails { Crash } {
+    let raw = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut raw)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let e = os_error(kind, path)
+            fail Crash { why: "${e.0}: ${e.1}" }
+        }
+    }
+    decoded_text(move raw, encoding)?
+}
+
+priv fn decoded_text(move raw: std.bytes.Bytes, encoding: Option<str>) -> str fails { Crash } {
+    let text = try { decode(move raw, encoding)? } catch { BadText { why } => fail Crash { why } }
+    std.text.from_utf8_lossy(text.view_of())
+}
+
+/// Python's `splitlines`.
+priv fn split_lines(text: str) -> Vec<str> {
+    let v: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let p: u64 = 0
+    while p < v.len {
+        let c = char_at(v, p)
+        let ends = (c.0 >= 0x0A && c.0 <= 0x0D) || (c.0 >= 0x1C && c.0 <= 0x1E) || c.0 == 0x85 || c.0 == 0x2028 || c.0 == 0x2029
+        let next = p + c.1
+        if ends {
+            out.push(text[from..p].clone())
+            if c.0 == 0x0D && peek(v, next) == '\n' { next += 1 }
+            from = next
+        }
+        p = next
+    }
+    if from < v.len { out.push(text[from..].clone()) }
+    out
+}
+
+/// A text, or a list of texts, as lines.
+priv fn lines_of(v: Value, split: bool) -> Option<Vec<str>> {
+    match v {
+        .Text(t) => .Some(if split { split_lines(t) } else { [t.clone()] })
+        .List(items) => {
+            let out: Vec<str> = []
+            for x in items {
+                if x is .Text(t) { out.push(t.clone()) } else { return .None }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// The patterns in all the files `v` names.
+priv fn lines_in_files(v: Value, what: str, encoding: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { BadConfig, Crash } {
+    let .Some(files) = lines_of(v, false) else { fail bad("ignore-from-file should contain $what, either as a list or string") }
+    let out: Vec<str> = []
+    for f in files { for line in split_lines(read_text(f, encoding)?) { out.push(line.clone()) } }
+    let _ = patterns(out)?
+    out
+}
+
+priv fn ignore_lines(v: Value) -> Vec<str> fails { BadConfig, Crash } {
+    let .Some(lines) = lines_of(v, true) else { fail bad("ignore should contain file patterns") }
+    let _ = patterns(lines)?
+    lines
+}
+
+/// The text that `extends` names: a preset or a file.
+priv fn base_text(v: Value, encoding: Option<str>) -> str needs { std.sys.Fs } fails { Crash } {
+    let name = match v {
+        .Text(t) => t.clone()
+        .List(_) | .Table(_) => fail Crash { why: "TypeError: expected str, bytes or os.PathLike object, not ${type_name(v)}" }
+        .Other { kind, .. } if kind == "bytes" => fail Crash { why: "TypeError: a bytes-like object is required, not 'str'" }
+        .Other { kind, .. } if kind == "set" => fail Crash { why: "TypeError: expected str, bytes or os.PathLike object, not set" }
+        _ => fail Crash { why: "TypeError: argument of type '${type_name(v)}' is not a container or iterable" }
+    }
+    if name != "default" && name != "relaxed" { return read_text(name, encoding)? }
+    let text = if name == "default" { DEFAULT_PRESET } else { RELAXED_PRESET }
+    if encoding.is_none() { return text }
+    // yamllint reads its own presets with the encoding too.
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    decoded_text(move raw, encoding)?
+}
+
+priv fn draft(text: str, how: Source) -> Draft needs { std.sys.Fs } fails { BadConfig, Crash } {
+    // About where Python gives up on files that extend each other.
+    if how.depth > 300 { fail bad("maximum recursion depth exceeded") }
+    let root = try { load(text)? } catch {
+        SyntaxError { problem, line, col, ptr, context, since, placed } =>
+            fail bad(SyntaxError { problem, line, col, ptr, context, since, placed }.explain(text))
+    }
+    let .Table(conf) = root else { fail bad("not a mapping") }
+    let rules = Table {}
+    if conf.find("rules") is .Some(i) {
+        let .Table(given) = conf.entries[i].value else { fail bad("rules should be a mapping") }
+        for e in given.entries {
+            let one = e.clone()
+            if e.value is .Text(w) {
+                if w == "enable" { one.value = .Table(Table {}) }
+                if w == "disable" { one.value = .Bool(false) }
+            }
+            rules.set_entry(one)
+        }
+    }
+    let d = Draft { rules }
+    if conf.find("extends") is .Some(i) {
+        let base = draft(base_text(conf.entries[i].value, how.encoding)?, Source { encoding: how.encoding.clone(), depth: how.depth + 1 })?
+        for e in d.rules.entries { merge_rule(mut base.rules, e) }
+        d.rules = base.rules.clone()
+        d.ignore = base.ignore.clone()
+    }
+    if conf.has("ignore") && conf.has("ignore-from-file") {
+        fail bad("ignore and ignore-from-file keys cannot be used together")
+    }
+    if conf.find("ignore-from-file") is .Some(i) { d.ignore = lines_in_files(conf.entries[i].value, "filename(s)", how.encoding)? }
+    if conf.find("ignore") is .Some(i) { d.ignore = ignore_lines(conf.entries[i].value)? }
+    if conf.find("yaml-files") is .Some(i) {
+        let v = conf.entries[i].value.clone()
+        let lines = lines_of(v, false) ?? []
+        if !(v is .List(_)) || lines_of(v, false).is_none() { fail bad("yaml-files should be a list of file patterns") }
+        let _ = patterns(lines)?
+        d.yaml_files = lines
+    }
+    if conf.find("locale") is .Some(i) {
+        let .Text(name) = conf.entries[i].value else { fail bad("locale should be a string") }
+        d.locale = .Some(name.clone())
+    }
+    for i in 0..d.rules.entries.len() {
+        let name = d.rules.entries[i].key.clone()
+        let .Some(known) = rule_named(if d.rules.has(name) { name } else { "" }) else { fail bad("no such rule: \"$name\"") }
+        let checked = check_rule(known, name, d.rules.entries[i].value, how.encoding)?
+        d.rules.entries[i].value = checked
+    }
+    d
+}
+
+/// Options add to an enabled rule and replace anything else.
+priv fn merge_rule(mut base: Table, e: Entry) {
+    if e.value is .Table(given) && base.find_same(e.same) is .Some(i) && base.entries[i].value is .Table(old) {
+        let merged = old.clone()
+        for o in given.entries { merged.set_entry(o.clone()) }
+        base.entries[i].value = .Table(merged)
+    } else { base.set_entry(e.clone()) }
+}
+
+/// Checks one rule's options and fills in the ones left out.
+priv fn check_rule(id: RuleId, name: str, given: Value, encoding: Option<str>) -> Value needs { std.sys.Fs } fails { BadConfig, Crash } {
+    if given is .Bool(false) { return .Bool(false) }
+    let .Table(conf) = given else { fail bad("rule \"$name\": should be either \"enable\", \"disable\" or a mapping") }
+    let out = conf.clone()
+    if conf.find("ignore-from-file") is .Some(i) {
+        let lines: Vec<Value> = []
+        for line in lines_in_files(conf.entries[i].value, "valid filename(s)", encoding)? { lines.push(.Text(line.clone())) }
+        out.set("ignore", .List(lines))
+    } else if conf.find("ignore") is .Some(i) {
+        let _ = ignore_lines(conf.entries[i].value)?
+    }
+    if conf.find("level") is .Some(i) {
+        let level = conf.entries[i].value.clone()
+        if !(level is .Text(w) && (w == "error" || w == "warning")) { fail bad("level should be \"error\" or \"warning\"") }
+    } else { out.set("level", .Text("error")) }
+    let options = options_of(id)
+    for e in conf.entries {
+        let is_text = e.same == text_key(e.key)
+        if is_text && (e.key == "ignore" || e.key == "ignore-from-file" || e.key == "level") { continue }
+        let known = false
+        for o in options {
+            if !is_text || o.key != e.key { continue }
+            known = true
+            let label = "option \"${e.key}\" of \"$name\""
+            match o.want {
+                .Flag => { if !(e.value is .Bool(_)) { fail bad("$label should be bool") } }
+                .Number => {
+                    // Python counts booleans as numbers.
+                    if !(e.value is .Int(_) | .Bool(_)) { fail bad("$label should be int") }
+                }
+                .Choice => {
+                    let ok = match e.value {
+                        .Bool(_) => o.flags
+                        // Python finds 0 and 1 among False and True.
+                        .Int(n) => o.numbers || (o.key == "required" && (n == 0 || n == 1))
+                        .Float(f) => o.key == "required" && (f == 0.0 || f == 1.0)
+                        .Text(w) => o.words.contains(w)
+                        _ => false
+                    }
+                    if !ok { fail bad("$label should be in ${o.shown}") }
+                }
+                .Texts => {
+                    let ok = e.value is .List(_)
+                    if ok {
+                        if lines_of(e.value, false) is .Some(words) {
+                            for w in words { if o.words.len() > 0 && !o.words.contains(w) { ok = false } }
+                        } else { ok = false }
+                    }
+                    if !ok { fail bad("$label should only contain values in ${o.shown}") }
+                }
+            }
+        }
+        if !known { fail bad("unknown option \"${e.key}\" for rule \"$name\"") }
+    }
+    for o in options { if !out.has(o.key) { out.set(o.key, o.preset.clone()) } }
+    if id is .QuotedStrings {
+        let need = word(out, "required")
+        let allowed = texts(out, "extra-allowed").len() > 0
+        let why = if need == "True" && allowed { "cannot use both \"required: true\" and \"extra-allowed\"" }
+            else if need == "True" && texts(out, "extra-required").len() > 0 { "cannot use both \"required: true\" and \"extra-required\"" }
+            else if need == "False" && allowed { "cannot use both \"required: false\" and \"extra-allowed\"" }
+            else { "" }
+        if why.len() > 0 { fail bad("quoted-strings: $why") }
+    }
+    .Table(out)
+}
+
+priv fn is_on(t: Table, key: str) -> bool { t.find(key) is .Some(i) && t.entries[i].value is .Bool(b) && b }
+
+priv fn amount(t: Table, key: str) -> i64 {
+    if t.find(key) is .Some(i) && t.entries[i].value is .Int(n) { return n }
+    if is_on(t, key) { 1 } else { 0 }
+}
+
+priv fn word(t: Table, key: str) -> str { if t.find(key) is .Some(i) { show_plain(t.entries[i].value) } else { "" } }
+
+priv fn texts(t: Table, key: str) -> Vec<str> { if t.find(key) is .Some(i) { lines_of(t.entries[i].value, true) ?? [] } else { [] } }
+
+priv fn matchers(t: Table, key: str) -> Vec<Matcher> {
+    let out: Vec<Matcher> = []
+    let given = if t.find(key) is .Some(i) { lines_of(t.entries[i].value, false) ?? [] } else { [] }
+    for p in given {
+        out.push(try { .Ready(Regex.read(p)?) } catch { BadPattern { why } => .Wrong("re.PatternError: $why") })
+    }
+    out
+}
+
+priv fn inside(t: Table) -> Inside {
+    Inside {
+        forbid: is_on(t, "forbid"), forbid_filled: word(t, "forbid") == "non-empty",
+        least: amount(t, "min-spaces-inside"), most: amount(t, "max-spaces-inside"),
+        least_empty: amount(t, "min-spaces-inside-empty"), most_empty: amount(t, "max-spaces-inside-empty")
+    }
+}
+
+priv fn compile(d: Draft) -> Config fails { Crash } {
+    let rules: Vec<Rule> = []
+    let s = Settings {}
+    for e in d.rules.entries {
+        let .Table(t) = e.value else { continue }
+        let .Some(id) = rule_named(e.key) else { continue }
+        rules.push(Rule { id, warning: word(t, "level") == "warning", ignore: patterns(texts(t, "ignore"))? })
+        match id {
+            .Anchors => {
+                s.undeclared_aliases = is_on(t, "forbid-undeclared-aliases")
+                s.duplicated_anchors = is_on(t, "forbid-duplicated-anchors")
+                s.unused_anchors = is_on(t, "forbid-unused-anchors")
+            }
+            .Braces => { s.braces = inside(t) }
+            .Brackets => { s.brackets = inside(t) }
+            .Colons => {
+                s.colon_before = amount(t, "max-spaces-before")
+                s.colon_after = amount(t, "max-spaces-after")
+            }
+            .Commas => {
+                s.comma_before = amount(t, "max-spaces-before")
+                s.comma_after_least = amount(t, "min-spaces-after")
+                s.comma_after = amount(t, "max-spaces-after")
+            }
+            .Comments => {
+                s.comment_space = is_on(t, "require-starting-space")
+                s.shebangs = is_on(t, "ignore-shebangs")
+                s.comment_distance = amount(t, "min-spaces-from-content")
+                s.comment_distance_shown = word(t, "min-spaces-from-content")
+            }
+            .DocumentEnd => { s.end_present = is_on(t, "present") }
+            .DocumentStart => { s.start_present = is_on(t, "present") }
+            .EmptyLines => {
+                s.empty_max = amount(t, "max")
+                s.empty_max_shown = word(t, "max")
+                s.empty_start = amount(t, "max-start")
+                s.empty_start_shown = word(t, "max-start")
+                s.empty_end = amount(t, "max-end")
+                s.empty_end_shown = word(t, "max-end")
+            }
+            .EmptyValues => {
+                s.empty_block = is_on(t, "forbid-in-block-mappings")
+                s.empty_flow = is_on(t, "forbid-in-flow-mappings")
+                s.empty_sequence = is_on(t, "forbid-in-block-sequences")
+            }
+            .FloatValues => {
+                s.float_numeral = is_on(t, "require-numeral-before-decimal")
+                s.float_scientific = is_on(t, "forbid-scientific-notation")
+                s.float_nan = is_on(t, "forbid-nan")
+                s.float_inf = is_on(t, "forbid-inf")
+            }
+            .Hyphens => { s.hyphen_after = amount(t, "max-spaces-after") }
+            .Indentation => {
+                s.spaces = if word(t, "spaces") == "consistent" { .None } else { .Some(amount(t, "spaces")) }
+                s.sequences = match word(t, "indent-sequences") {
+                    "True" => .Indented
+                    "False" => .Flat
+                    "whatever" => .Either
+                    _ => .Consistent
+                }
+                s.multi_line = is_on(t, "check-multi-line-strings")
+            }
+            .KeyDuplicates => { s.merge_keys = is_on(t, "forbid-duplicated-merge-keys") }
+            .KeyOrdering => { s.unordered_keys = matchers(t, "ignored-keys") }
+            .LineLength => {
+                s.length = amount(t, "max")
+                s.length_shown = word(t, "max")
+                s.long_mappings = is_on(t, "allow-non-breakable-inline-mappings")
+                s.long_words = is_on(t, "allow-non-breakable-words") || s.long_mappings
+            }
+            .NewLines => { s.dos = word(t, "type") == "dos" }
+            .OctalValues => {
+                s.octal_implicit = is_on(t, "forbid-implicit-octal")
+                s.octal_explicit = is_on(t, "forbid-explicit-octal")
+            }
+            .QuotedStrings => {
+                s.quotes = match word(t, "quote-type") { "single" => .Single, "double" => .Double, "consistent" => .Consistent, _ => .Any }
+                s.quotes_need = match word(t, "required") { "True" => .Always, "False" => .Never, "only-when-needed" => .WhenNeeded, _ => .Unclear }
+                s.quotes_required = matchers(t, "extra-required")
+                s.quotes_allowed = matchers(t, "extra-allowed")
+                s.quoted_quotes = is_on(t, "allow-quoted-quotes")
+                s.quoted_keys = is_on(t, "check-keys")
+            }
+            .Truthy => {
+                s.truthy_allowed = texts(t, "allowed-values")
+                s.truthy_allowed.sort()
+                s.truthy_keys = is_on(t, "check-keys")
+            }
+            .CommentsIndentation | .FinalNewline | .TrailingSpaces | .Syntax => {}
+        }
+    }
+    Config { rules, settings: s, ignore: patterns(d.ignore)?, yaml_files: patterns(d.yaml_files)?, locale: d.locale.clone() }
+}

@@ -1,0 +1,9 @@
+/yamllint-blood
+/build/
+/.blood/
+.DS_Store
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Options follow yamllint's cli.py, Copyright (C) 2016 Adrien Vergé. How they are read, and the help, follow
+// Python 3.15's argparse.
+
+/// The command line: options, their errors, and the help text.
+namespace yamllint
+
+const PROGRAM: str = "yamllint-blood"
+const VERSION: str = "yamllint-blood 0.2.0 (yamllint 1.38.0)"
+
+const DESCRIPTION: str = "A linter for YAML files. yamllint does not only check for syntax validity, but for weirdnesses like key repetition and cosmetic problems such as lines length, trailing spaces, indentation, etc."
+
+const FORMATS: [str; 5] = ["parsable", "standard", "colored", "github", "auto"]
+
+@derive(Copy, Eq)
+priv enum Act { Help, Files, Stdin, ConfigFile, ConfigData, ListFiles, Format, Strict, NoWarnings, Version }
+
+priv struct Flag {
+    act: Act
+    /// How it is written; none for the files.
+    names: Vec<str>
+    /// What stands for its value, if it takes one.
+    value: str
+    help: str
+}
+
+/// The formats with `between` between them.
+priv fn format_list(between: str) -> str {
+    let out = ""
+    for f in FORMATS { out = if out.len() > 0 { "$out$between$f" } else { f.clone() } }
+    out
+}
+
+priv fn flags() -> Vec<Flag> {
+    [
+        Flag { act: .Help, names: ["-h", "--help"], value: "", help: "show this help message and exit" },
+        Flag { act: .Stdin, names: ["-"], value: "", help: "read from standard input" },
+        Flag { act: .ConfigFile, names: ["-c", "--config-file"], value: "CONFIG_FILE", help: "path to a custom configuration" },
+        Flag { act: .ConfigData, names: ["-d", "--config-data"], value: "CONFIG_DATA", help: "custom configuration (as YAML source)" },
+        Flag { act: .ListFiles, names: ["--list-files"], value: "", help: "list files to lint and exit" },
+        Flag { act: .Format, names: ["-f", "--format"], value: "{${format_list(",")}}", help: "format for parsing output" },
+        Flag { act: .Strict, names: ["-s", "--strict"], value: "", help: "return non-zero exit code on warnings as well as errors" },
+        Flag { act: .NoWarnings, names: ["--no-warnings"], value: "", help: "output only error level problems" },
+        Flag { act: .Version, names: ["-v", "--version"], value: "", help: "show program's version number and exit" },
+    ]
+}
+
+priv struct Options {
+    files: Vec<str> = []
+    stdin: bool = false
+    config_file: Option<str> = Option.None
+    config_data: Option<str> = Option.None
+    list: bool = false
+    format: str = "auto"
+    strict: bool = false
+    no_warnings: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+/// Why the command line makes no sense.
+priv struct Misuse { why: str }
+
+/// One way to read an argument as an option.
+priv struct Reading {
+    /// The place in `flags()`, or none for an unknown option.
+    flag: Option<u64> = Option.None
+    name: str
+    /// Whether `=` stood before the value.
+    equals: bool = false
+    /// A value in the same argument.
+    value: Option<str> = Option.None
+}
+
+priv struct Parse {
+    flags: Vec<Flag>
+    options: Options = Options {}
+    /// Options given so far that exclude others.
+    seen: Vec<Act> = []
+    unknown: Vec<str> = []
+}
+
+priv fn Parse.named(p: Parse, name: str) -> Option<u64> {
+    for i in 0..p.flags.len() { if p.flags[i].names.contains(name) { return .Some(i) } }
+    .None
+}
+
+/// The ways to read `arg` as an option; `.None` when it is a file.
+priv fn Parse.readings(p: Parse, arg: str) -> Option<Vec<Reading>> {
+    if !arg.starts_with("-") { return .None }
+    if p.named(arg) is .Some(i) { return .Some([Reading { flag: .Some(i), name: arg.clone() }]) }
+    let equals = (try arg.find("=")).ok()
+    let head = arg.clone()
+    let value: Option<str> = .None
+    if equals is .Some(at) {
+        head = arg[..at].clone()
+        value = .Some(arg[at + 1..].clone())
+        if p.named(head) is .Some(i) { return .Some([Reading { flag: .Some(i), name: head, equals: true, value }]) }
+    }
+    let out: Vec<Reading> = []
+    let long = arg.starts_with("--")
+    for i in 0..p.flags.len() {
+        for name in p.flags[i].names {
+            if !long && name.len() == 2 && arg.starts_with(name) {
+                out.push(Reading { flag: .Some(i), name: name.clone(), value: .Some(arg[2..].clone()) })
+            } else if name.starts_with(head) {
+                out.push(Reading { flag: .Some(i), name: name.clone(), equals: equals.is_some(), value: value.clone() })
+            }
+        }
+    }
+    if out.len() > 0 { return .Some(out) }
+    let v: [u8] = arg
+    // Negative numbers and texts with a space are files.
+    if is_digit(peek(v, 1)) || (peek(v, 1) == '.' && is_digit(peek(v, 2))) || arg.contains(" ") { return .None }
+    .Some([Reading { name: arg.clone() }])
+}
+
+priv fn parse_options(args: Vec<str>) -> Options fails { Misuse, Crash } {
+    let p = Parse { flags: flags() }
+    let found: Vec<Option<Vec<Reading>>> = []
+    let end = args.len()
+    for i in 0..args.len() {
+        if end == args.len() && args[i] == "--" { end = i }
+        let r: Option<Vec<Reading>> = if i >= end { .None } else { p.readings(args[i]) }
+        found.push(r)
+    }
+    let taken = false
+    let i: u64 = 0
+    while i < args.len() {
+        if found[i].is_none() {
+            let next = i
+            while next < args.len() && found[next].is_none() { next += 1 }
+            let list: Vec<str> = []
+            for k in i..next { if taken || k != end { list.push(args[k].clone()) } }
+            // Only the first run of files counts.
+            if taken { for x in list { p.unknown.push(x.clone()) } }
+            else {
+                p.options.files = list.clone()
+                if list.len() > 0 { p.exclude(.Files, .Stdin)? }
+            }
+            taken = true
+            i = next
+            continue
+        }
+        i = p.option(args, found, i, end)?
+        if p.options.help || p.options.version { return move p.options }
+    }
+    if !p.seen.contains(.Files) && !p.seen.contains(.Stdin) { fail Misuse { why: "one of the arguments FILE_OR_DIR - is required" } }
+    if p.unknown.len() > 0 { fail Misuse { why: "unrecognized arguments: ${std.text.join(p.unknown, " ")}" } }
+    move p.options
+}
+
+priv fn act_name(p: Parse, act: Act) -> str {
+    for f in p.flags { if f.act == act { return std.text.join(f.names, "/") } }
+    "FILE_OR_DIR"
+}
+
+priv fn Parse.exclude(mut p: Parse, act: Act, other: Act) fails { Misuse } {
+    if !p.seen.contains(act) { p.seen.push(act) }
+    if p.seen.contains(other) { fail Misuse { why: "argument ${act_name(p, act)}: not allowed with argument ${act_name(p, other)}" } }
+}
+
+/// Takes the option at `i` and gives the place after it and its value.
+priv fn Parse.option(mut p: Parse, args: Vec<str>, found: Vec<Option<Vec<Reading>>>, i: u64, end: u64) -> u64 fails { Misuse, Crash } {
+    let .Some(ways) = found[i] else { return i + 1 }
+    if ways.len() > 1 {
+        let names: Vec<str> = []
+        for w in ways { names.push(w.name.clone()) }
+        fail Misuse { why: "ambiguous option: ${args[i]} could match ${std.text.join(names, ", ")}" }
+    }
+    let r = ways[0].clone()
+    let stop = i + 1
+    // Short options written together take effect once all are read.
+    let ready: Vec<(Act, str)> = []
+    let .Some(flag) = r.flag else {
+        p.unknown.push(args[i].clone())
+        return stop
+    }
+    while true {
+        let act = p.flags[flag].act
+        let label = act_name(p, act)
+        let wants = p.flags[flag].value.len() > 0
+        let .Some(value) = r.value else {
+            if wants {
+                if stop >= args.len() || stop == end || found[stop].is_some() { fail Misuse { why: "argument $label: expected one argument" } }
+                ready.push((act, args[stop].clone()))
+                stop += 1
+            } else { ready.push((act, "")) }
+            break
+        }
+        if wants {
+            ready.push((act, value.clone()))
+            break
+        }
+        if r.name == "-" { fail Crash { why: "IndexError: string index out of range" } }
+        if r.name.starts_with("--") || value.len() == 0 || r.equals || value.starts_with("-") {
+            fail Misuse { why: "argument $label: ignored explicit argument ${repr(value)}" }
+        }
+        ready.push((act, ""))
+        let size = char_at(value, 0).1
+        let name = "-${value[..size]}"
+        let .Some(next) = p.named(name) else {
+            p.unknown.push("-$value")
+            break
+        }
+        flag = next
+        let rest = value[size..].clone()
+        let equals = rest.starts_with("=")
+        r = Reading { flag: .Some(flag), name, equals, value: if rest.len() == 0 { .None } else if equals { .Some(rest[1..].clone()) } else { .Some(rest) } }
+    }
+    for x in ready {
+        let value = x.1.clone()
+        match x.0 {
+            .Help => { p.options.help = true; return stop }
+            .Version => { p.options.version = true; return stop }
+            .Stdin => {
+                p.exclude(.Stdin, .Files)?
+                p.options.stdin = true
+            }
+            .ConfigFile => {
+                p.exclude(.ConfigFile, .ConfigData)?
+                p.options.config_file = .Some(value)
+            }
+            .ConfigData => {
+                p.exclude(.ConfigData, .ConfigFile)?
+                p.options.config_data = .Some(value)
+            }
+            .Format => {
+                check_format(value)?
+                p.options.format = value
+            }
+            .ListFiles => { p.options.list = true }
+            .Strict => { p.options.strict = true }
+            .NoWarnings => { p.options.no_warnings = true }
+            .Files => {}
+        }
+    }
+    stop
+}
+
+priv fn check_format(value: str) fails { Misuse } {
+    let best = ""
+    let score: u64 = 0
+    let shown: Vec<str> = []
+    for f in FORMATS {
+        if value == f { return }
+        shown.push(repr(f))
+        let a = code_points(f)
+        let b = code_points(value)
+        // The share of equal characters, in millionths; 60 % is close enough.
+        let share = 2_000_000 * common(a, b, 0, a.len(), 0, b.len()) / (a.len() + b.len())
+        if share >= 600_000 && (share > score || (share == score && f > best)) {
+            score = share
+            best = f.clone()
+        }
+    }
+    let hint = if best.len() > 0 { ", maybe you meant ${repr(best)}?" } else { "" }
+    fail Misuse { why: "argument -f/--format: invalid choice: ${repr(value)}$hint (choose from ${std.text.join(shown, ", ")})" }
+}
+
+/// How many characters the longest common piece has, plus the same for what is left and right of it.
+priv fn common(a: Vec<u32>, b: Vec<u32>, a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let size: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    for i in a0..a1 {
+        for j in b0..b1 {
+            let n: u64 = 0
+            while i + n < a1 && j + n < b1 && a[i + n] == b[j + n] { n += 1 }
+            if n > size {
+                size = n
+                x = i
+                y = j
+            }
+        }
+    }
+    if size == 0 { return 0 }
+    size + common(a, b, a0, x, b0, y) + common(a, b, x + size, a1, y + size, b1)
+}
+
+/// Text with the color codes that do not count for its width.
+priv struct Shown { text: str, color: str, more: str = "", more_color: str = "", before: str = "", after: str = "" }
+
+priv fn Shown.width(s: Shown) -> u64 { s.before.len() + s.text.len() + s.more.len() + s.after.len() }
+
+priv fn Shown.print(s: Shown, color: bool) -> str {
+    if !color { return "${s.before}${s.text}${s.more}${s.after}" }
+    let more = if s.more.len() > 0 { "\x1b[${s.more_color}m${s.more}" } else { "" }
+    "${s.before}\x1b[${s.color}m${s.text}$more\x1b[0m${s.after}"
+}
+
+priv fn paint(text: str, code: str, color: bool) -> str {
+    if color && text.len() > 0 { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    pad(mut out, 0, n)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The options as the usage line shows them, and how many of them come before the files.
+priv fn usage_parts(all: Vec<Flag>) -> (Vec<Shown>, u64) {
+    let out: Vec<Shown> = []
+    for f in all {
+        if f.act is .Stdin { continue }
+        let name = f.names[0].clone()
+        let color = if name.len() > 2 { "36" } else { "32" }
+        let one = Shown { text: name, color, before: "[", after: "]" }
+        if f.value.len() > 0 {
+            one.text = "${one.text} "
+            one.more = f.value.clone()
+            one.more_color = "33"
+        }
+        if f.act is .ConfigFile { one.after = " |" }
+        if f.act is .ConfigData { one.before = "" }
+        out.push(one)
+    }
+    let split = out.len()
+    out.push(Shown { text: "-", color: "32", before: "(", after: " |" })
+    out.push(Shown { text: "FILE_OR_DIR ...", color: "32", after: ")" })
+    (out, split)
+}
+
+priv fn usage_lines(parts: [Shown], first_line: bool, first: u64, indent: u64, width: u64, color: bool) -> str {
+    let out = ""
+    let at = first
+    let begun = first == indent - 1 && first_line
+    for p in parts {
+        let n = p.width()
+        if begun && at + 1 + n > width {
+            out = "$out\n${spaces(indent)}"
+            at = indent - 1
+        } else if begun { out = "$out " }
+        out = "$out${p.print(color)}"
+        at += n + 1
+        begun = true
+    }
+    out
+}
+
+/// The usage message for a terminal of `columns`.
+priv fn usage(columns: u64, color: bool) -> str {
+    let width = if columns > 2 { columns - 2 } else { 0 }
+    let made = usage_parts(flags())
+    let parts = made.0.view_of()
+    let head = "${paint("usage: ", "1;34", color)}${paint(PROGRAM, "1;35", color)}"
+    let total = 7 + PROGRAM.len()
+    let whole = total
+    for p in parts { whole += p.width() + 1 }
+    if whole <= width { return "$head${usage_lines(parts, true, 0, 1, 100_000, color)}\n" }
+    if total * 4 <= 3 * width {
+        let indent = total + 1
+        let start = usage_lines(parts[..made.1], true, total, indent, width, color)
+        return "$head$start\n${spaces(indent)}${usage_lines(parts[made.1..], false, indent - 1, indent, width, color)}\n"
+    }
+    let all = usage_lines(parts, false, 6, 7, width, color)
+    if all.contains("\n") {
+        all = "${usage_lines(parts[..made.1], false, 6, 7, width, color)}\n${spaces(7)}${usage_lines(parts[made.1..], false, 6, 7, width, color)}"
+    }
+    "$head\n${spaces(7)}$all\n"
+}
+
+/// Python's `textwrap.wrap`.
+priv fn wrap(text: str, width: u64) -> Vec<str> {
+    // Words, spaces, and the parts of words that end in a hyphen.
+    let chunks: Vec<str> = []
+    let v: [u8] = text
+    let from: u64 = 0
+    for i in 0..v.len {
+        let cut = i + 1 == v.len || v[i] == ' ' || v[i + 1] == ' ' || (v[i] == '-' && i > 1 && is_letter(v[i - 1].to_u32()) && is_letter(v[i + 1].to_u32()))
+        if cut {
+            chunks.push(text[from..i + 1].clone())
+            from = i + 1
+        }
+    }
+    let out: Vec<str> = []
+    let line = ""
+    let k: u64 = 0
+    while k < chunks.len() {
+        let c = chunks[k].clone()
+        if line.len() == 0 && c == " " && out.len() > 0 { k += 1; continue }
+        if line.len() + c.len() <= width {
+            line = "$line$c"
+            k += 1
+            continue
+        }
+        if c.len() > width {
+            let room = width - line.len()
+            line = "$line${c[..room]}"
+            chunks[k] = c[room..].clone()
+        }
+        out.push(trim_end(line))
+        line = ""
+    }
+    line = trim_end(line)
+    if line.len() > 0 { out.push(line) }
+    out
+}
+
+priv fn help(columns: u64, color: bool) -> str {
+    let width = if columns > 2 { columns - 2 } else { 0 }
+    let all = flags()
+    all.insert(1, Flag { act: .Files, names: [], value: "FILE_OR_DIR", help: "files to check" }) ?? ()
+    let most = std.num.min(24, std.num.max(if width > 20 { width - 20 } else { 0 }, 4))
+    let out = "${usage(columns, color)}\n${std.text.join(wrap(DESCRIPTION, std.num.max(width, 11)), "\n")}\n"
+    for section in ["positional arguments:", "options:"] {
+        out = "$out\n${paint(section, "1;34", color)}\n"
+        for f in all {
+            if (f.act is .Files) != (section == "positional arguments:") { continue }
+            let plain: u64 = 0
+            let shown = ""
+            for n in f.names {
+                if plain > 0 {
+                    shown = "$shown, "
+                    plain += 2
+                }
+                shown = "$shown${paint(n, if n.len() > 2 { "1;36" } else { "1;32" }, color)}"
+                plain += n.len()
+            }
+            if f.value.len() > 0 {
+                if plain > 0 {
+                    shown = "$shown "
+                    plain += 1
+                }
+                shown = "$shown${paint(f.value, if f.act is .Files { "1;32" } else { "1;33" }, color)}"
+                plain += f.value.len()
+            }
+            let lines = wrap(f.help, std.num.max(if width > most { width - most } else { 0 }, 11))
+            let gap = if plain + 4 <= most { spaces(most - plain - 2) } else { "\n${spaces(most)}" }
+            out = "$out  $shown$gap${std.text.join(lines, "\n${spaces(most)}")}\n"
+        }
+    }
+    out
+}
+
+/// How wide Python thinks the terminal is.
+priv fn terminal_columns() -> u64 needs { std.sys.Env, std.sys.Tty } {
+    let asked = std.num.parse_i64(std.sys.Env.var("COLUMNS") ?? "") ?? 0
+    if asked > 0 { return asked.to_u64() }
+    let fd: std.os.Fd = std.os.from_raw(1)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    if size is .Some(ws) && ws.cols > 0 { ws.cols.to_u64() } else { 80 }
+}
+
+/// Whether Python would color messages on this descriptor.
+priv fn wants_color(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let python = std.sys.Env.var("PYTHON_COLORS") ?? ""
+    if python == "0" { return false }
+    if python == "1" { return true }
+    if (std.sys.Env.var("NO_COLOR") ?? "").len() > 0 { return false }
+    if (std.sys.Env.var("FORCE_COLOR") ?? "").len() > 0 { return true }
+    if (std.sys.Env.var("TERM") ?? "") == "dumb" { return false }
+    std.sys.Stdio.is_tty(fd)
+}
+
+priv fn misuse(args: Vec<str>) -> str {
+    try { let _ = parse_options(args)?; "fine" } catch { Misuse { why } | Crash { why } => why }
+}
+
+test "command line" {
+    let o = parse_options(["-sf", "parsable", "--config-data=relaxed", "a", "--", "-b"])?
+    assert o.strict && o.format == "parsable" && o.config_data == .Some("relaxed") && o.files == ["a", "-b"]
+    assert parse_options(["-"])?.stdin
+    assert parse_options(["--stri", "--form=auto", "-5", "-a b"])?.files == ["-5", "-a b"]
+    assert parse_options(["-f=auto", "--version", "--nope"])?.version
+    assert misuse([]) == "one of the arguments FILE_OR_DIR - is required"
+    assert misuse(["-", "a"]) == "argument FILE_OR_DIR: not allowed with argument -"
+    assert misuse(["-c"]) == "argument -c/--config-file: expected one argument"
+    assert misuse(["-c", "x", "-d", "y", "a"]) == "argument -d/--config-data: not allowed with argument -c/--config-file"
+    assert misuse(["--con", "x", "a"]) == "ambiguous option: --con could match --config-file, --config-data"
+    assert misuse(["--nope", "a"]) == "unrecognized arguments: --nope"
+    assert misuse(["a", "-s", "b"]) == "unrecognized arguments: b"
+    assert misuse(["-f", "parsible", "a"])
+        == "argument -f/--format: invalid choice: 'parsible', maybe you meant 'parsable'? (choose from 'parsable', 'standard', 'colored', 'github', 'auto')"
+}
+
+test "help wraps to the terminal" {
+    assert usage(200, false) == "usage: yamllint-blood [-h] [-c CONFIG_FILE | -d CONFIG_DATA] [--list-files] [-f {parsable,standard,colored,github,auto}] [-s] [--no-warnings] [-v] (- | FILE_OR_DIR ...)\n"
+    for line in help(50, false).lines() { assert line.len() <= 48 || line.contains("{") }
+    assert wrap("return non-zero exit code", 11) == ["return non-", "zero exit", "code"]
+}

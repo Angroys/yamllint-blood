@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Follows yamllint's linter.py and parser.py, Copyright (C) 2016 Adrien Vergé.
+
+/// Runs the rules over one text and applies the comments that turn them off.
+namespace yamllint
+
+/// One line, without its line break.
+@derive(Copy)
+priv struct Line { number: u64, start: u64, end: u64 }
+
+priv struct Report {
+    problems: Vec<Problem> = []
+    /// The syntax error, until its place comes.
+    pending: Option<Problem> = Option.None
+}
+
+priv fn bit(id: RuleId) -> u32 {
+    let n: u32 = 0
+    for r in RULES {
+        if r.1 == id { return 1u32 << n }
+        n += 1
+    }
+    0
+}
+
+priv fn line_at(src: [u8], number: u64, start: u64) -> Line {
+    let nl = std.bytes.find_byte(src, start, src.len, '\n')
+    Line { number, start, end: if nl < src.len && nl > 0 && nl > start && src[nl - 1] == '\r' { nl - 1 } else { nl } }
+}
+
+/// What a `# yamllint ...` comment asks for: `.None` if it is not `command`, else the rules it names.
+/// No names means all rules, given as `all`.
+priv fn directive_rules(comment: [u8], command: str, all: u32) -> Option<u32> {
+    let head = "# yamllint $command"
+    let h: [u8] = head
+    if comment.len < h.len || !comment[..h.len].eq(h) { return .None }
+    let end = comment.len
+    while end > h.len && is_space(comment[end - 1]) { end -= 1 }
+    let rules: u32 = 0
+    let named = false
+    let p = h.len
+    while p < end {
+        if comment[p] != ' ' || end - p < 7 || !comment[p + 1..p + 6].eq(b"rule:") { return .None }
+        let from = p + 6
+        p = from
+        while p < end && !is_space(comment[p]) { p += 1 }
+        if p == from { return .None }
+        named = true
+        if rule_named(std.text.from_utf8_lossy(comment[from..p])) is .Some(id) { rules |= bit(id) }
+    }
+    .Some(if named { rules & all } else { all })
+}
+
+/// `# yamllint disable-file` on the first line.
+priv fn is_file_disabled(src: [u8]) -> bool {
+    let l = line_at(src, 1, 0)
+    if l.end == 0 || src[0] != '#' { return false }
+    let p: u64 = 1
+    while p < l.end && is_space(src[p]) { p += 1 }
+    let end = l.end
+    while end > p && is_space(src[end - 1]) { end -= 1 }
+    src[p..end].eq(b"yamllint disable-file")
+}
+
+priv fn accept(mut out: Report, move p: Problem) {
+    if out.pending is .Some(s) && s.line <= p.line && s.col <= p.col {
+        // The error replaces the first problem at or after its place, which it probably caused.
+        let error = std.mem.replace(mut out.pending, .None)
+        if error is .Some(e) { out.problems.push(Problem { line: e.line, col: e.col, rule: .Syntax, warning: false, text: e.text.clone() }) }
+        return
+    }
+    out.problems.push(p)
+}
+
+/// The problems of `src`, in the order yamllint gives them, and the Python error that cut them short, if one did.
+/// `path` is for the rules' own ignore patterns.
+priv fn lint(src: [u8], conf: Config, path: str) -> (Vec<Problem>, Option<str>) needs { LocaleSys } {
+    if is_file_disabled(src) { return ([], .None) }
+    let out = Report {}
+    let in_ = Input { tokens: [], extra: std.bytes.Bytes.new() }
+    // How many tokens the rules see.
+    let count: u64 = 0
+    if find_unprintable(src) is .Some(at) {
+        let begin = at
+        while begin > 0 && src[begin - 1] != '\n' { begin -= 1 }
+        let line: u64 = 1
+        for c in src[..at] { if c == '\n' { line += 1 } }
+        out.pending = .Some(Problem {
+            line, col: chars_in(src, begin, at) + 1, rule: .Syntax, warning: false,
+            text: "syntax error: special characters are not allowed (syntax)"
+        })
+    } else {
+        let s = scan(src, std.u64.MAX)
+        try { parse(src, s)? } catch {
+            SyntaxError { problem, line, col, .. } => {
+                out.pending = .Some(Problem {
+                    line: line + 1, col: col + 1, rule: .Syntax, warning: false, text: "syntax error: $problem (syntax)"
+                })
+            }
+        }
+        count = s.tokens.len()
+        // Rules look two tokens ahead, so they stop earlier when the scan breaks off.
+        if s.error.is_some() { count = if count > 2 { count - 2 } else { 0 } }
+        in_ = Input { tokens: std.mem.replace(mut s.tokens, []), extra: std.mem.replace(mut s.extra, std.bytes.Bytes.new()) }
+    }
+
+    let token_rules: Vec<(RuleId, bool)> = []
+    let comment_rules: Vec<(RuleId, bool)> = []
+    let line_rules: Vec<(RuleId, bool)> = []
+    let all: u32 = 0
+    for r in conf.rules {
+        if is_matched(r.ignore, path) { continue }
+        all |= bit(r.id)
+        let one = (r.id, r.warning)
+        match r.id {
+            .Comments | .CommentsIndentation => comment_rules.push(one)
+            .EmptyLines | .LineLength | .FinalNewline | .NewLines | .TrailingSpaces => line_rules.push(one)
+            _ => token_rules.push(one)
+        }
+    }
+
+    let r = Run { has_locale: conf.locale.is_some() }
+    let o = conf.settings
+    let line = line_at(src, 1, 0)
+    let more = true
+    let off: u32 = 0
+    let off_line: u32 = 0
+    let off_next: u32 = 0
+
+    // Tokens and comments come before the end of their line; problems leave at the end of the line.
+    let i: u64 = 0
+    while i < count {
+        let t = in_.tokens[i]
+        while more && line.number < t.start.line + 1 {
+            finish_line(mut r, mut out, o, src, line, line_rules, off | off_line)
+            off_line = off_next
+            off_next = 0
+            more = next_line(src, mut line)
+        }
+        for x in token_rules {
+            r.rule = x.0
+            r.warning = x.1
+            check_token(mut r, o, in_, src, i)
+        }
+        if r.crash.is_some() { return (std.mem.replace(mut out.problems, []), r.crash.clone()) }
+
+        // Comments between this token and the next.
+        let next = if i + 1 < in_.tokens.len() { in_.tokens[i + 1] } else { Token {} }
+        i += 1
+        if next.kind is .Nothing || (t.end.line == next.start.line && !(t.kind is .StreamStart) && !(next.kind is .StreamEnd)) { continue }
+        let from = t.end.ptr
+        let to = std.num.max(next.start.ptr, from)
+        let number = t.end.line + 1
+        let col = t.end.col + 1
+        let before: Option<Comment> = .None
+        while from < to {
+            let hash = std.bytes.find_byte(src, from, to, '#')
+            if hash == to { break }
+            // Skip to the comment's line.
+            let start = from
+            for p in from..hash {
+                if src[p] == '\n' {
+                    number += 1
+                    col = 1
+                    start = p + 1
+                }
+            }
+            let end = std.bytes.find_byte(src, hash, src.len, '\n')
+            let inline = !(t.kind is .StreamStart) && number == t.end.line + 1 && (t.end.ptr == 0 || src[t.end.ptr - 1] != '\n')
+            let c = Comment { line: number, col: col + chars_in(src, start, hash), ptr: hash, inline }
+            while more && line.number < number {
+                finish_line(mut r, mut out, o, src, line, line_rules, off | off_line)
+                off_line = off_next
+                off_next = 0
+                more = next_line(src, mut line)
+            }
+            for x in comment_rules {
+                r.rule = x.0
+                r.warning = x.1
+                if x.0 is .Comments { check_comment(mut r, o, src, t, c) } else { check_comment_indent(mut r, src, t, next, before, c) }
+            }
+            let text = src[hash..end]
+            if directive_rules(text, "disable-line", all) is .Some(d) { if inline { off_line |= d } else { off_next |= d } }
+            else if directive_rules(text, "disable", all) is .Some(d) { off |= d }
+            else if directive_rules(text, "enable", std.u32.MAX) is .Some(d) { off &= std.u32.MAX - d }
+            before = .Some(c)
+            from = end
+        }
+    }
+    while more {
+        finish_line(mut r, mut out, o, src, line, line_rules, off | off_line)
+        off_line = off_next
+        off_next = 0
+        more = next_line(src, mut line)
+    }
+    if out.pending is .Some(e) {
+        out.problems.push(Problem { line: e.line, col: e.col, rule: .Syntax, warning: false, text: e.text.clone() })
+    }
+    (std.mem.replace(mut out.problems, []), .None)
+}
+
+priv fn next_line(src: [u8], mut line: Line) -> bool {
+    let nl = std.bytes.find_byte(src, line.end, src.len, '\n')
+    if nl == src.len { return false }
+    line = line_at(src, line.number + 1, nl + 1)
+    true
+}
+
+/// Checks a line, then lets out the held problems whose rules are on.
+priv fn finish_line(mut r: Run, mut out: Report, o: Settings, src: [u8], l: Line, rules: Vec<(RuleId, bool)>, off: u32) {
+    for x in rules {
+        r.rule = x.0
+        r.warning = x.1
+        check_line(mut r, o, src, l)
+    }
+    if r.held.len() == 0 { return }
+    let held = std.mem.replace(mut r.held, [])
+    for p in move held { if off & bit(p.rule) == 0 { accept(mut out, p) } }
+}
+
+priv fn check_line(mut r: Run, o: Settings, src: [u8], l: Line) {
+    match r.rule {
+        .TrailingSpaces => {
+            let p = l.end
+            while p > l.start && is_space(src[p - 1]) { p -= 1 }
+            if p != l.end && (src[p] == ' ' || src[p] == '\t') { report(mut r, l.number, chars_in(src, l.start, p) + 1, "trailing spaces") }
+        }
+        .FinalNewline => {
+            if l.end == src.len && l.end > l.start {
+                report(mut r, l.number, chars_in(src, l.start, l.end) + 1, "no new line character at the end of file")
+            }
+        }
+        .NewLines => {
+            if l.start != 0 || l.end >= src.len { return }
+            let dos = src[l.end] == '\r' && peek(src, l.end + 1) == '\n'
+            if dos != o.dos {
+                let want = if o.dos { "\\r\\n" } else { "\\n" }
+                report(mut r, 1, chars_in(src, 0, l.end) + 1, "wrong new line character: expected $want")
+            }
+        }
+        .EmptyLines => check_empty(mut r, o, src, l)
+        .LineLength => {
+            // Never more characters than bytes.
+            if (l.end - l.start).to_i64() > o.length { check_length(mut r, o, src, l) }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_empty(mut r: Run, o: Settings, src: [u8], l: Line) {
+    if l.start != l.end || l.end >= src.len { return }
+    let end = l.end
+    // Only the last line of a run reports.
+    if src[end] == '\n' && peek(src, end + 1) == '\n' { return }
+    if src[end] == '\r' && peek(src, end + 1) == '\n' && peek(src, end + 2) == '\r' && peek(src, end + 3) == '\n' { return }
+    let n: i64 = 0
+    let start = l.start
+    while start >= 2 && src[start - 2] == '\r' && src[start - 1] == '\n' {
+        n += 1
+        start -= 2
+    }
+    while start >= 1 && src[start - 1] == '\n' {
+        n += 1
+        start -= 1
+    }
+    let most = o.empty_max
+    let most_shown = o.empty_max_shown.clone()
+    if start == 0 {
+        n += 1
+        most = o.empty_start
+        most_shown = o.empty_start_shown.clone()
+    }
+    if (end + 1 == src.len && src[end] == '\n') || (end + 2 == src.len && src[end] == '\r' && src[end + 1] == '\n') {
+        // A file that is one line break is fine.
+        if end == 0 { return }
+        most = o.empty_end
+        most_shown = o.empty_end_shown.clone()
+    }
+    if n > most { report(mut r, l.number, 1, "too many blank lines ($n > $most_shown)") }
+}
+
+priv fn check_length(mut r: Run, o: Settings, src: [u8], l: Line) {
+    let n = chars_in(src, l.start, l.end).to_i64()
+    if n <= o.length { return }
+    if o.long_words {
+        let p = l.start
+        while p < l.end && src[p] == ' ' { p += 1 }
+        if p != l.end {
+            if src[p] == '#' {
+                while peek(src, p) == '#' { p += 1 }
+                p += 1
+            } else if src[p] == '-' { p += 2 }
+            if p >= l.end || std.bytes.find_byte(src, p, l.end, ' ') == l.end { return }
+            if o.long_mappings && is_long_value(src[l.start..l.end]) { return }
+        }
+    }
+    report(mut r, l.number, (o.length + 1).to_u64(), "line too long ($n > ${o.length_shown} characters)")
+}
+
+/// Whether the line is `key: value` with no space in the value.
+priv fn is_long_value(line: [u8]) -> bool {
+    if find_unprintable(line).is_some() { return false }
+    let s = scan(line, std.u64.MAX)
+    let i: u64 = 0
+    while i < s.tokens.len() && !(s.tokens[i].kind is .BlockMapStart) { i += 1 }
+    while i + 1 < s.tokens.len() {
+        if s.tokens[i].kind is .Value {
+            let v = s.tokens[i + 1]
+            if v.kind is .Scalar {
+                // yamllint counts from the column, which differs from the place after a U+2028.
+                let from: u64 = 0
+                for _ in 0..v.start.col { from += char_len(line, from) }
+                return !one_of(' ', line[std.num.min(from, line.len)..])
+            }
+            i += 1
+        }
+        i += 1
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Comment {
+    line: u64
+    col: u64
+    ptr: u64
+    /// Whether content comes before it on its line.
+    inline: bool
+}
+
+priv fn check_comment(mut r: Run, o: Settings, src: [u8], before: Token, c: Comment) {
+    if o.comment_distance != -1 && c.inline && chars_in(src, before.end.ptr, c.ptr).to_i64() < o.comment_distance {
+        report(mut r, c.line, c.col, "too few spaces before comment: expected ${o.comment_distance_shown}")
+    }
+    if !o.comment_space { return }
+    let p = c.ptr + 1
+    while peek(src, p) == '#' { p += 1 }
+    if p >= src.len || (o.shebangs && c.line == 1 && c.col == 1 && src[p] == '!') { return }
+    if src[p] != ' ' && src[p] != '\n' && src[p] != '\r' {
+        report(mut r, c.line, c.col + p - c.ptr, "missing starting space in comment")
+    }
+}
+
+priv fn check_comment_indent(mut r: Run, src: [u8], before: Token, after: Token, last: Option<Comment>, c: Comment) {
+    let at_start = before.kind is .StreamStart
+    if !at_start && before.end.line + 1 == c.line { return }
+    let next = if after.kind is .StreamEnd { 0 } else { after.start.col }
+    let prev: u64 = 0
+    if !at_start {
+        let start = before.start.ptr
+        while start > 0 && src[start - 1] != '\n' { start -= 1 }
+        while peek(src, start) == ' ' {
+            start += 1
+            prev += 1
+        }
+    }
+    if next > prev { prev = next }
+    // Once a comment went back to a lower level, the ones after it stay there.
+    if last is .Some(b) && !b.inline { prev = b.col - 1 }
+    if c.col - 1 != prev && c.col - 1 != next { report(mut r, c.line, c.col, "comment not indented like content") }
+}

@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The grammar follows PyYAML's parser.py (MIT, see LICENSE-PYYAML), so errors come at the same token.
+
+/// Checks that tokens form valid YAML, and records the structure when asked.
+namespace yamllint
+
+@derive(Copy, Eq)
+pub enum EventKind { DocStart, Scalar, Alias, SeqStart, SeqEnd, MapStart, MapEnd }
+
+@derive(Copy)
+pub struct Event {
+    pub kind: EventKind
+    pub start: Mark = Mark {}
+    /// The scalar or alias token; `.None` for a missing value.
+    pub token: Option<u64> = Option.None
+    pub anchor: Option<u64> = Option.None
+    pub tag: Option<u64> = Option.None
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    DocStart
+    DocEnd
+    DocContent
+    BlockNode
+    BlockSeq
+    IndentlessSeq
+    BlockMapKey
+    BlockMapValue
+    FlowSeqFirst
+    FlowSeq
+    FlowPairKey
+    FlowPairValue
+    FlowPairEnd
+    FlowMapFirst
+    FlowMapKey
+    FlowMapValue
+    FlowMapEmpty
+    Done
+}
+
+priv struct Parser {
+    at: u64 = 1
+    states: Vec<State> = []
+    state: State = State.DocStart
+    /// Tag handles declared by %TAG lines, as token numbers.
+    handles: Vec<u64> = []
+    /// Where the open collections began, for messages.
+    marks: Vec<Mark> = []
+    events: Vec<Event> = []
+    record: bool
+}
+
+priv fn token_name(k: Kind) -> str {
+    match k {
+        .Directive => "'<directive>'"
+        .DocStart => "'<document start>'"
+        .DocEnd => "'<document end>'"
+        .StreamStart => "'<stream start>'"
+        .StreamEnd | .Nothing => "'<stream end>'"
+        .BlockSeqStart => "'<block sequence start>'"
+        .BlockMapStart => "'<block mapping start>'"
+        .BlockEnd => "'<block end>'"
+        .FlowSeqStart => "'['"
+        .FlowMapStart => "'{'"
+        .FlowSeqEnd => "']'"
+        .FlowMapEnd => "'}'"
+        .Key => "'?'"
+        .Value => "':'"
+        .BlockEntry => "'-'"
+        .FlowEntry => "','"
+        .Alias => "'<alias>'"
+        .Anchor => "'<anchor>'"
+        .Tag => "'<tag>'"
+        .Scalar => "'<scalar>'"
+    }
+}
+
+/// The kind of the current token. Fails with the scanner's error where the tokens stop.
+@inline
+priv fn now(p: Parser, s: Scan) -> Kind fails { SyntaxError } {
+    if p.at < s.tokens.len() { return s.tokens[p.at].kind }
+    if s.error is .Some(e) { fail e.clone() }
+    .Nothing
+}
+
+/// Where a token begins.
+priv fn begin(s: Scan, at: u64) -> Mark { if at < s.tokens.len() { s.tokens[at].start } else { Mark {} } }
+
+priv fn refuse(s: Scan, at: u64, move problem: str) -> SyntaxError {
+    let m = begin(s, at)
+    SyntaxError { problem, line: m.line, col: m.col, ptr: m.ptr }
+}
+
+/// Refuses what stands at `p.at` inside the innermost collection.
+priv fn refuse_in(p: Parser, s: Scan, context: str, move problem: str) -> SyntaxError {
+    SyntaxError { context: context.clone(), since: .Some(p.marks[p.marks.len() - 1]), ..refuse(s, p.at, problem) }
+}
+
+priv fn emit(mut p: Parser, e: Event) { if p.record { p.events.push(e) } }
+
+priv fn missing(mut p: Parser, at: Mark) { emit(mut p, Event { kind: .Scalar, start: at }) }
+
+priv fn back(mut p: Parser) { p.state = p.states.pop() ?? .Done }
+
+priv fn close_collection(mut p: Parser, kind: EventKind) {
+    p.at += 1
+    let _ = p.marks.pop() ?? Mark {}
+    emit(mut p, Event { kind })
+    back(mut p)
+}
+
+/// Checks the whole stream.
+pub fn parse(src: [u8], s: Scan) fails { SyntaxError } {
+    let p = Parser { record: false }
+    run_parser(mut p, src, s)?
+}
+
+/// Reads the whole stream: its events, and the error that ended it.
+pub fn parse_events(src: [u8], s: Scan) -> (Vec<Event>, Option<SyntaxError>) {
+    let p = Parser { record: true }
+    let error: Option<SyntaxError> = try {
+        run_parser(mut p, src, s)?
+        Option<SyntaxError>.None
+    } catch {
+        SyntaxError { problem, line, col, ptr, context, since, placed } => .Some(SyntaxError { problem, line, col, ptr, context, since, placed })
+    }
+    (std.mem.replace(mut p.events, []), error)
+}
+
+priv fn run_parser(mut p: Parser, src: [u8], s: Scan) fails { SyntaxError } {
+    let k = now(p, s)?
+    if !(k is .Directive | .DocStart | .StreamEnd) {
+        emit(mut p, Event { kind: .DocStart, start: begin(s, p.at) })
+        p.states.push(.DocEnd)
+        p.state = .BlockNode
+    }
+    while p.state != .Done { advance(mut p, src, s)? }
+}
+
+/// Parses a node in place and comes back to `next` after it, unless `empty` says there is none.
+priv fn node_then(mut p: Parser, src: [u8], s: Scan, next: State, empty: bool, block: bool, indentless: bool) fails { SyntaxError } {
+    if empty {
+        p.state = next
+        missing(mut p, s.tokens[p.at - 1].end)
+    } else {
+        p.states.push(next)
+        node(mut p, src, s, block, indentless)?
+    }
+}
+
+priv fn advance(mut p: Parser, src: [u8], s: Scan) fails { SyntaxError } {
+    let k = now(p, s)?
+    match p.state {
+        .DocStart => {
+            while now(p, s)? is .DocEnd { p.at += 1 }
+            if now(p, s)? is .StreamEnd | .Nothing {
+                p.state = .Done
+                return
+            }
+            let start = begin(s, p.at)
+            directives(mut p, src, s)?
+            let found = now(p, s)?
+            if !(found is .DocStart) { fail refuse(s, p.at, "expected '<document start>', but found ${token_name(found)}") }
+            emit(mut p, Event { kind: .DocStart, start })
+            p.at += 1
+            p.states.push(.DocEnd)
+            p.state = .DocContent
+        }
+        .DocEnd => {
+            if k is .DocEnd { p.at += 1 }
+            p.state = .DocStart
+        }
+        .DocContent => {
+            if k is .Directive | .DocStart | .DocEnd | .StreamEnd {
+                missing(mut p, begin(s, p.at))
+                back(mut p)
+            } else { node(mut p, src, s, true, false)? }
+        }
+        .BlockNode => node(mut p, src, s, true, false)?
+        .BlockSeq => {
+            if k is .BlockEntry {
+                p.at += 1
+                let empty = now(p, s)? is .BlockEntry | .BlockEnd
+                node_then(mut p, src, s, .BlockSeq, empty, true, false)?
+            } else {
+                if !(k is .BlockEnd) { fail refuse_in(p, s, "while parsing a block collection", "expected <block end>, but found ${token_name(k)}") }
+                close_collection(mut p, .SeqEnd)
+            }
+        }
+        .IndentlessSeq => {
+            if k is .BlockEntry {
+                p.at += 1
+                let empty = now(p, s)? is .BlockEntry | .Key | .Value | .BlockEnd
+                node_then(mut p, src, s, .IndentlessSeq, empty, true, false)?
+            } else {
+                emit(mut p, Event { kind: .SeqEnd })
+                back(mut p)
+            }
+        }
+        .BlockMapKey => {
+            if k is .Key {
+                p.at += 1
+                let empty = now(p, s)? is .Key | .Value | .BlockEnd
+                node_then(mut p, src, s, .BlockMapValue, empty, true, true)?
+            } else {
+                if !(k is .BlockEnd) { fail refuse_in(p, s, "while parsing a block mapping", "expected <block end>, but found ${token_name(k)}") }
+                close_collection(mut p, .MapEnd)
+            }
+        }
+        .BlockMapValue => {
+            if k is .Value {
+                p.at += 1
+                let empty = now(p, s)? is .Key | .Value | .BlockEnd
+                node_then(mut p, src, s, .BlockMapKey, empty, true, true)?
+            } else {
+                p.state = .BlockMapKey
+                missing(mut p, begin(s, p.at))
+            }
+        }
+        .FlowSeqFirst | .FlowSeq => {
+            if !(k is .FlowSeqEnd) {
+                if p.state is .FlowSeq {
+                    if !(k is .FlowEntry) { fail refuse_in(p, s, "while parsing a flow sequence", "expected ',' or ']', but got ${token_name(k)}") }
+                    p.at += 1
+                }
+                let next = now(p, s)?
+                if next is .Key {
+                    emit(mut p, Event { kind: .MapStart, start: begin(s, p.at) })
+                    p.state = .FlowPairKey
+                    return
+                }
+                if !(next is .FlowSeqEnd) {
+                    p.states.push(.FlowSeq)
+                    node(mut p, src, s, false, false)?
+                    return
+                }
+            }
+            close_collection(mut p, .SeqEnd)
+        }
+        .FlowPairKey => {
+            p.at += 1
+            let empty = now(p, s)? is .Value | .FlowEntry | .FlowSeqEnd
+            node_then(mut p, src, s, .FlowPairValue, empty, false, false)?
+        }
+        .FlowPairValue => {
+            if k is .Value {
+                p.at += 1
+                let empty = now(p, s)? is .FlowEntry | .FlowSeqEnd
+                node_then(mut p, src, s, .FlowPairEnd, empty, false, false)?
+            } else {
+                p.state = .FlowPairEnd
+                missing(mut p, begin(s, p.at))
+            }
+        }
+        .FlowPairEnd => {
+            emit(mut p, Event { kind: .MapEnd })
+            p.state = .FlowSeq
+        }
+        .FlowMapFirst | .FlowMapKey => {
+            if !(k is .FlowMapEnd) {
+                if p.state is .FlowMapKey {
+                    if !(k is .FlowEntry) { fail refuse_in(p, s, "while parsing a flow mapping", "expected ',' or '}', but got ${token_name(k)}") }
+                    p.at += 1
+                }
+                let next = now(p, s)?
+                if next is .Key {
+                    p.at += 1
+                    let empty = now(p, s)? is .Value | .FlowEntry | .FlowMapEnd
+                    node_then(mut p, src, s, .FlowMapValue, empty, false, false)?
+                    return
+                }
+                if !(next is .FlowMapEnd) {
+                    p.states.push(.FlowMapEmpty)
+                    node(mut p, src, s, false, false)?
+                    return
+                }
+            }
+            close_collection(mut p, .MapEnd)
+        }
+        .FlowMapValue => {
+            if k is .Value {
+                p.at += 1
+                let empty = now(p, s)? is .FlowEntry | .FlowMapEnd
+                node_then(mut p, src, s, .FlowMapKey, empty, false, false)?
+            } else {
+                p.state = .FlowMapKey
+                missing(mut p, begin(s, p.at))
+            }
+        }
+        .FlowMapEmpty => {
+            p.state = .FlowMapKey
+            missing(mut p, begin(s, p.at))
+        }
+        .Done => {}
+    }
+}
+
+priv fn directives(mut p: Parser, src: [u8], s: Scan) fails { SyntaxError } {
+    p.handles.clear()
+    let versioned = false
+    while now(p, s)? is .Directive {
+        let t = s.tokens[p.at]
+        let name = src[t.from..t.to]
+        if name.eq(b"YAML") {
+            if versioned { fail refuse(s, p.at, "found duplicate YAML directive") }
+            if t.a != 1 { fail refuse(s, p.at, "found incompatible YAML document (version 1.* is required)") }
+            versioned = true
+        } else if name.eq(b"TAG") {
+            if declared(p, src, s, src[t.a..t.b]) { fail refuse(s, p.at, "duplicate tag handle ${repr(src[t.a..t.b])}") }
+            p.handles.push(p.at)
+        }
+        p.at += 1
+    }
+}
+
+priv fn declared(p: Parser, src: [u8], s: Scan, handle: [u8]) -> bool {
+    for h in p.handles {
+        let t = s.tokens[h]
+        if src[t.a..t.b].eq(handle) { return true }
+    }
+    false
+}
+
+priv fn node(mut p: Parser, src: [u8], s: Scan, block: bool, indentless: bool) fails { SyntaxError } {
+    let k = now(p, s)?
+    let e = Event { kind: .Scalar, start: begin(s, p.at) }
+    if k is .Alias {
+        emit(mut p, Event { kind: .Alias, token: .Some(p.at), ..e })
+        p.at += 1
+        back(mut p)
+        return
+    }
+    while true {
+        if k is .Anchor && e.anchor.is_none() { e.anchor = .Some(p.at) }
+        else if k is .Tag && e.tag.is_none() { e.tag = .Some(p.at) }
+        else { break }
+        p.at += 1
+        k = now(p, s)?
+    }
+    if e.tag is .Some(at) {
+        let t = s.tokens[at]
+        let handle = src[t.a..t.b]
+        if handle.len > 0 && !handle.eq(b"!") && !handle.eq(b"!!") && !declared(p, src, s, handle) {
+            fail SyntaxError { context: "while parsing a node", since: .Some(e.start), ..refuse(s, at, "found undefined tag handle ${repr(handle)}") }
+        }
+    }
+    let next: State = match k {
+        .BlockEntry if indentless => .IndentlessSeq
+        .Scalar => {
+            emit(mut p, Event { token: .Some(p.at), ..e })
+            p.at += 1
+            back(mut p)
+            return
+        }
+        .FlowSeqStart => .FlowSeqFirst
+        .FlowMapStart => .FlowMapFirst
+        .BlockSeqStart if block => .BlockSeq
+        .BlockMapStart if block => .BlockMapKey
+        _ => {
+            if e.anchor.is_none() && e.tag.is_none() {
+                let what = if block { "block" } else { "flow" }
+                fail SyntaxError { context: "while parsing a $what node", ..refuse(s, p.at, "expected the node content, but found ${token_name(k)}") }
+            }
+            emit(mut p, e)
+            back(mut p)
+            return
+        }
+    }
+    emit(mut p, Event { kind: if next is .FlowMapFirst | .BlockMapKey { .MapStart } else { .SeqStart }, ..e })
+    if !(next is .IndentlessSeq) {
+        p.marks.push(begin(s, p.at))
+        p.at += 1
+    }
+    p.state = next
+}

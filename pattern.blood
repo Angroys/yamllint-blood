@@ -1,0 +1,1209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Follows the syntax, the meaning and the messages of Python's `re` module.
+
+/// Regular expressions as Python reads them, for the options that take patterns.
+namespace yamllint
+
+const NO_LIMIT: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq)
+priv enum Place {
+    /// `\A`, and `^` without the `m` flag.
+    Start
+    LineStart
+    /// `$` without the `m` flag: also before a final line break.
+    End
+    LineEnd
+    /// `\Z` and `\z`.
+    VeryEnd
+    Word
+    NoWord
+    AsciiWord
+    NoAsciiWord
+}
+
+@derive(Copy, Eq)
+priv enum Greed { Greedy, Lazy, Possessive }
+
+@derive(Copy)
+priv struct Flags {
+    fold: bool = false
+    lines: bool = false
+    all: bool = false
+    ascii: bool = false
+    verbose: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Class { Range(u32, u32), Digit, Space, Word, NoDigit, NoSpace, NoWord }
+
+priv struct CharSet {
+    negated: bool = false
+    ascii: bool = false
+    fold: bool = false
+    parts: Vec<Class> = []
+}
+
+/// One step of the program. Places in the program are indices into it.
+@derive(Copy)
+priv enum Step {
+    Char(u32)
+    /// A letter in any case; holds what it folds to.
+    Folded { to: u32, ascii: bool }
+    /// Any character but a line break.
+    Any
+    AnyAtAll
+    Set(u32)
+    At(Place)
+    Save(u32)
+    Jump(u32)
+    /// Tries the next step, then the other one.
+    Split(u32)
+    /// Repeats the one-character step that follows.
+    Many { least: u32, most: u32, greed: Greed }
+    LoopStart(u32)
+    /// Goes to `body` again or on to the next step.
+    Loop { id: u32, least: u32, most: u32, lazy: bool, body: u32 }
+    /// The later try of a lazy loop's body.
+    LoopMore { id: u32, most: u32, body: u32 }
+    Back { group: u32, fold: bool, ascii: bool }
+    /// Runs the steps after it up to `Done`, then goes to `next`.
+    Look { behind: u32, negated: bool, next: u32 }
+    Atomic(u32)
+    /// Goes to `other` when the group did not match.
+    When { group: u32, other: u32 }
+    Never
+    Done
+}
+
+/// A parsed piece of a pattern. Pieces point at each other by index.
+priv enum Piece {
+    One(Step)
+    Row(Vec<u32>)
+    Either(Vec<u32>)
+    Group { number: u32, inner: u32 }
+    /// A group with its own flags: nothing by itself, but not a plain group either.
+    Scoped(u32)
+    Repeat { least: u32, most: u32, greed: Greed, inner: u32 }
+    Look { ahead: bool, negated: bool, inner: u32 }
+    Atomic(u32)
+    When { group: u32, yes: u32, no: Option<u32> }
+}
+
+/// Why a pattern is refused, in Python's words.
+pub struct BadPattern { pub why: str }
+
+pub struct Regex {
+    priv steps: Vec<Step> = []
+    priv sets: Vec<CharSet> = []
+    priv groups: u32 = 1
+    priv loops: u32 = 0
+    /// A byte every match starts with.
+    priv first: Option<u8> = Option.None
+    /// Only the start of the text can match.
+    priv anchored: bool = false
+}
+
+priv struct Reader {
+    text: Vec<u32>
+    at: u64 = 0
+    /// Characters of the current unit: 0 at the end, 2 for a backslash and what follows, else 1.
+    size: u64 = 0
+    pieces: Vec<Piece> = []
+    sets: Vec<CharSet> = []
+    names: Vec<str> = []
+    /// For each group, the least and the most characters it takes, once it is closed.
+    widths: Vec<Option<(u64, u64)>> = [Option.None]
+    flags: Flags = Flags {}
+    /// Groups from this number on were opened inside the current look-behind.
+    behind: Option<u64> = Option.None
+    /// Groups that conditions name before they exist, with their places.
+    asked: Vec<(u64, u64)> = []
+}
+
+const WIDEST: u64 = 0xFFFF_FFFF_FFFF
+
+priv fn say(r: Reader, move why: str, at: u64) -> BadPattern {
+    let message = "$why at position $at"
+    let line: u64 = 1
+    let begin: u64 = 0
+    for i in 0..r.text.len() {
+        if r.text[i] == '\n' {
+            if i < at {
+                line += 1
+                begin = i + 1
+            }
+        }
+    }
+    if r.text.contains(10) { message = "$message (line $line, column ${at + 1 - begin})" }
+    BadPattern { why: message }
+}
+
+/// A failure `back` characters before the next unit.
+priv fn oops(r: Reader, why: str, back: u64) -> BadPattern { say(r, why.clone(), r.at - back) }
+
+priv fn look(mut r: Reader) fails { BadPattern } {
+    r.size = 0
+    if r.at >= r.text.len() { return }
+    r.size = 1
+    if r.text[r.at] == '\\' {
+        if r.at + 1 >= r.text.len() { fail say(r, "bad escape (end of pattern)", r.text.len() - 1) }
+        r.size = 2
+    }
+}
+
+/// The next unit if it is one plain character, else 0.
+priv fn plain(r: Reader) -> u32 { if r.size == 1 { r.text[r.at] } else { 0 } }
+
+priv fn skip(mut r: Reader) fails { BadPattern } {
+    r.at += r.size
+    look(mut r)?
+}
+
+priv fn eat(mut r: Reader, c: u32) -> bool fails { BadPattern } {
+    if r.size != 1 || r.text[r.at] != c { return false }
+    skip(mut r)?
+    true
+}
+
+priv fn spell(r: Reader, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in from..to { push_code(mut out, r.text[i].to_u64()) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads a name up to `end`, and gives where it starts and ends.
+priv fn until(mut r: Reader, end: u32, what: str) -> (u64, u64) fails { BadPattern } {
+    let from = r.at
+    while true {
+        if r.size == 0 {
+            if r.at == from { fail oops(r, "missing $what", 0) }
+            let mark = std.bytes.Bytes.new()
+            push_code(mut mark, end.to_u64())
+            fail oops(r, "missing ${std.text.from_utf8_lossy(mark.view_of())}, unterminated name", r.at - from)
+        }
+        let to = r.at
+        let hit = plain(r) == end
+        skip(mut r)?
+        if hit {
+            if to == from { fail oops(r, "missing $what", 1) }
+            return (from, to)
+        }
+    }
+    (0, 0)
+}
+
+priv fn check_name(r: Reader, name: str) fails { BadPattern } {
+    let first = true
+    let ok = name.len() > 0
+    for ch in name.chars() {
+        let c = ch.to_u64().to_u32()
+        if !in_ranges(WORD, c) || (first && in_ranges(DIGIT, c)) { ok = false }
+        first = false
+    }
+    if !ok { fail oops(r, "bad character in group name ${repr(name)}", chars_in(name, 0, name.len()) + 1) }
+}
+
+priv fn find_name(r: Reader, name: str) -> Option<u64> {
+    for i in 0..r.names.len() { if r.names[i] == name { return .Some(i + 1) } }
+    .None
+}
+
+priv fn check_group(r: Reader, group: u64, back: u64) fails { BadPattern } {
+    if group < r.widths.len() && r.widths[group].is_none() { fail oops(r, "cannot refer to an open group", back) }
+}
+
+priv fn check_behind(r: Reader, group: u64) fails { BadPattern } {
+    if r.behind is .Some(first) {
+        if group >= r.widths.len() || r.widths[group].is_none() { fail oops(r, "cannot refer to an open group", 0) }
+        if group >= first { fail oops(r, "cannot refer to group defined in the same lookbehind subpattern", 0) }
+    }
+}
+
+/// Whether `c` lies in one of the sorted ranges.
+priv fn in_ranges(list: [u32], c: u32) -> bool {
+    let low: u64 = 0
+    let high = list.len / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if c < list[mid * 2] { high = mid } else if c > list[mid * 2 + 1] { low = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// One character for all that match each other without case.
+priv fn fold(c: u32, ascii: bool) -> u32 {
+    if c < 128 || ascii { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    let low: u64 = 0
+    let high = FOLD.len() / 4
+    while low < high {
+        let mid = (low + high) / 2
+        if c < FOLD[mid * 4] { high = mid }
+        else if c > FOLD[mid * 4 + 1] { low = mid + 1 }
+        else {
+            let from = c - FOLD[mid * 4]
+            return if from % FOLD[mid * 4 + 2] == 0 { FOLD[mid * 4 + 3] + from } else { c }
+        }
+    }
+    c
+}
+
+priv fn is_word(c: u32, ascii: bool) -> bool {
+    if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+    !ascii && in_ranges(WORD, c)
+}
+
+priv fn is_digit_char(c: u32, ascii: bool) -> bool {
+    if c < 128 || ascii { return c >= '0' && c <= '9' }
+    in_ranges(DIGIT, c)
+}
+
+/// Python's `str.isspace`.
+priv fn is_white(c: u32, ascii: bool) -> bool {
+    if c == ' ' || (c >= 9 && c <= 13) { return true }
+    if ascii { return false }
+    (c >= 0x1C && c <= 0x1F) || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn holds(s: CharSet, given: u32) -> bool {
+    let c = if s.fold { fold(given, s.ascii) } else { given }
+    for p in s.parts {
+        let hit = match p {
+            .Range(a, b) => c >= a && c <= b
+            .Digit => is_digit_char(c, s.ascii)
+            .Space => is_white(c, s.ascii)
+            .Word => is_word(c, s.ascii)
+            .NoDigit => !is_digit_char(c, s.ascii)
+            .NoSpace => !is_white(c, s.ascii)
+            .NoWord => !is_word(c, s.ascii)
+        }
+        if hit { return !s.negated }
+    }
+    s.negated
+}
+
+priv fn add_piece(mut r: Reader, move p: Piece) -> u32 {
+    r.pieces.push(p)
+    (r.pieces.len() - 1).to_u32()
+}
+
+priv fn add_set(mut r: Reader, move s: CharSet) -> Step {
+    if s.fold {
+        // Also hold what the characters of each range fold to.
+        let more: Vec<Class> = []
+        for p in s.parts {
+            if p is .Range(a, b) {
+                if s.ascii {
+                    let x = std.num.max(a, 65)
+                    let y = std.num.min(b, 90)
+                    if x <= y { more.push(.Range(x + 32, y + 32)) }
+                } else {
+                    for i in 0..FOLD.len() / 4 {
+                        let step = FOLD[i * 4 + 2]
+                        let x = FOLD[i * 4]
+                        while x <= FOLD[i * 4 + 1] {
+                            if x >= a && x <= b {
+                                let to = FOLD[i * 4 + 3] + (x - FOLD[i * 4])
+                                more.push(.Range(to, to))
+                            }
+                            x += step
+                        }
+                    }
+                }
+            }
+        }
+        for p in more { s.parts.push(p) }
+    }
+    r.sets.push(s)
+    .Set((r.sets.len() - 1).to_u32())
+}
+
+priv fn letter(c: u32, f: Flags) -> Step {
+    if !f.fold { return .Char(c) }
+    .Folded { to: fold(c, f.ascii), ascii: f.ascii }
+}
+
+priv fn is_octal(c: u32) -> bool { c >= '0' && c <= '7' }
+
+priv fn is_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn hex_escape(mut r: Reader, from: u64, count: u64) -> u32 fails { BadPattern } {
+    let value: u64 = 0
+    let n: u64 = 0
+    while n < count && r.size == 1 && r.text[r.at] < 128 && is_hex(r.text[r.at].to_u8()) {
+        value = value * 16 + hex_value(r.text[r.at].to_u8())
+        skip(mut r)?
+        n += 1
+    }
+    if n < count { fail oops(r, "incomplete escape ${spell(r, from, r.at)}", r.at - from) }
+    if value > 0x10FFFF { fail oops(r, "bad escape ${spell(r, from, r.at)}", r.at - from) }
+    value.to_u32()
+}
+
+/// What an escape means: a class, or else one character.
+priv fn escape_unit(mut r: Reader, in_set: bool) -> (Option<Class>, u32) fails { BadPattern } {
+    let from = r.at
+    let c = r.text[from + 1]
+    skip(mut r)?
+    let class: Option<Class> = match c {
+        'd' => .Some(.Digit)
+        'D' => .Some(.NoDigit)
+        's' => .Some(.Space)
+        'S' => .Some(.NoSpace)
+        'w' => .Some(.Word)
+        'W' => .Some(.NoWord)
+        _ => .None
+    }
+    if class.is_some() { return (class, 0) }
+    let simple: u32 = match c { 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, '\\' => 92, _ => 0 }
+    if simple > 0 { return (.None, simple) }
+    if c == 'x' { return (.None, hex_escape(mut r, from, 2)?) }
+    if c == 'u' { return (.None, hex_escape(mut r, from, 4)?) }
+    if c == 'U' { return (.None, hex_escape(mut r, from, 8)?) }
+    if c == 'N' {
+        if !eat(mut r, '{')? { fail oops(r, "missing {", 0) }
+        let name = until(mut r, '}', "character name")?
+        fail BadPattern { why: "yamllint-blood does not know characters by name: \\N{${spell(r, name.0, name.1)}}; write \\uXXXX instead" }
+    }
+    if is_octal(c) && (in_set || c == '0') {
+        let value = c - '0'
+        for _ in 0..2 {
+            if !is_octal(plain(r)) { break }
+            value = value * 8 + plain(r) - '0'
+            skip(mut r)?
+        }
+        if value > 0xFF { fail oops(r, "octal escape value ${spell(r, from, r.at)} outside of range 0-0o377", r.at - from) }
+        return (.None, value)
+    }
+    if is_letter(c) || (c >= '0' && c <= '9') { fail oops(r, "bad escape ${spell(r, from, r.at)}", r.at - from) }
+    (.None, c)
+}
+
+priv fn read_escape(mut r: Reader, f: Flags) -> Step fails { BadPattern } {
+    let from = r.at
+    let c = r.text[from + 1]
+    let place: Option<Place> = match c {
+        'A' => .Some(.Start)
+        'Z' | 'z' => .Some(.VeryEnd)
+        'b' => .Some(if f.ascii { .AsciiWord } else { .Word })
+        'B' => .Some(if f.ascii { .NoAsciiWord } else { .NoWord })
+        _ => .None
+    }
+    if place is .Some(p) {
+        skip(mut r)?
+        return .At(p)
+    }
+    if c >= '1' && c <= '9' {
+        skip(mut r)?
+        let group = (c - '0').to_u64()
+        let d = plain(r)
+        if d >= '0' && d <= '9' {
+            group = group * 10 + (d - '0').to_u64()
+            skip(mut r)?
+            if is_octal(c) && is_octal(d) && is_octal(plain(r)) {
+                let value = ((c - '0') * 8 + d - '0') * 8 + plain(r) - '0'
+                skip(mut r)?
+                if value > 0xFF { fail oops(r, "octal escape value ${spell(r, from, r.at)} outside of range 0-0o377", r.at - from) }
+                return letter(value, f)
+            }
+        }
+        if group >= r.widths.len() { fail oops(r, "invalid group reference $group", r.at - from - 1) }
+        check_group(r, group, r.at - from)?
+        check_behind(r, group)?
+        return .Back { group: group.to_u32(), fold: f.fold, ascii: f.ascii }
+    }
+    let unit = escape_unit(mut r, false)?
+    if unit.0 is .Some(k) { return add_set(mut r, CharSet { ascii: f.ascii, fold: f.fold, parts: [k] }) }
+    letter(unit.1, f)
+}
+
+priv fn read_set(mut r: Reader, f: Flags) -> Step fails { BadPattern } {
+    let here = r.at
+    skip(mut r)?
+    let set = CharSet { ascii: f.ascii, fold: f.fold, negated: eat(mut r, '^')? }
+    while true {
+        if r.size == 0 { fail oops(r, "unterminated character set", r.at - here) }
+        if plain(r) == ']' && set.parts.len() > 0 {
+            skip(mut r)?
+            break
+        }
+        let from = r.at
+        let first = set_unit(mut r)?
+        let last = first.1
+        if eat(mut r, '-')? {
+            if r.size == 0 { fail oops(r, "unterminated character set", r.at - here) }
+            if plain(r) == ']' {
+                skip(mut r)?
+                set.parts.push(first.0 ?? .Range(first.1, first.1))
+                set.parts.push(.Range(45, 45))
+                break
+            }
+            // Python names the pieces as they stand, without the digits of a longer escape.
+            let to = r.at
+            let size = r.size
+            let second = set_unit(mut r)?
+            if first.0.is_some() || second.0.is_some() || second.1 < first.1 {
+                let a = spell(r, from, from + (if r.text[from] == '\\' { 2 } else { 1 }))
+                fail oops(r, "bad character range $a-${spell(r, to, to + size)}", (if r.text[from] == '\\' { 2 } else { 1 }) + 1 + size)
+            }
+            last = second.1
+        }
+        set.parts.push(first.0 ?? .Range(first.1, last))
+    }
+    if set.parts.len() == 1 && !set.negated && set.parts[0] is .Range(a, b) && a == b { return letter(a, f) }
+    add_set(mut r, set)
+}
+
+priv fn set_unit(mut r: Reader) -> (Option<Class>, u32) fails { BadPattern } {
+    if r.size == 2 { return escape_unit(mut r, true)? }
+    let c = r.text[r.at]
+    skip(mut r)?
+    (.None, c)
+}
+
+priv fn read_either(mut r: Reader, f: Flags, top: bool) -> u32 fails { BadPattern } {
+    let own = f
+    let rows: Vec<u32> = [read_row(mut r, mut own, top)?]
+    while eat(mut r, '|')? { rows.push(read_row(mut r, mut own, false)?) }
+    if rows.len() == 1 { rows[0] } else { add_piece(mut r, .Either(rows)) }
+}
+
+/// `*`, `+`, `?` or `{..}` as the least and the most; `.None` when a brace is just a brace.
+priv fn read_count(mut r: Reader) -> Option<(u32, u32)> fails { BadPattern } {
+    let c = plain(r)
+    let here = r.at
+    skip(mut r)?
+    if c == '?' { return .Some((0, 1)) }
+    if c == '*' { return .Some((0, NO_LIMIT)) }
+    if c == '+' { return .Some((1, NO_LIMIT)) }
+    if plain(r) == '}' { return .None }
+    let low = read_number(mut r)?
+    let high = low
+    if eat(mut r, ',')? { high = read_number(mut r)? }
+    if !eat(mut r, '}')? {
+        r.at = here + 1
+        look(mut r)?
+        return .None
+    }
+    let least = low ?? 0
+    let most = high ?? NO_LIMIT.to_u64()
+    if (low is .Some(n) && n >= NO_LIMIT.to_u64()) || (high is .Some(m) && m >= NO_LIMIT.to_u64()) {
+        fail BadPattern { why: "OverflowError: the repetition number is too large" }
+    }
+    if most < least { fail oops(r, "min repeat greater than max repeat", r.at - here - 1) }
+    .Some((least.to_u32(), most.to_u32()))
+}
+
+priv fn read_number(mut r: Reader) -> Option<u64> fails { BadPattern } {
+    let n: Option<u64> = .None
+    while plain(r) >= '0' && plain(r) <= '9' {
+        n = .Some(std.num.min((n ?? 0) * 10 + (plain(r) - '0').to_u64(), 1 << 40))
+        skip(mut r)?
+    }
+    n
+}
+
+priv fn read_row(mut r: Reader, mut f: Flags, top: bool) -> u32 fails { BadPattern } {
+    let row: Vec<u32> = []
+    while r.size > 0 {
+        let c = plain(r)
+        if c == '|' || c == ')' { break }
+        if f.verbose && r.size == 1 {
+            if c == ' ' || (c >= 9 && c <= 13) {
+                skip(mut r)?
+                continue
+            }
+            if c == '#' {
+                while r.size > 0 && plain(r) != '\n' { skip(mut r)? }
+                skip(mut r)?
+                continue
+            }
+        }
+        let one: Step = if r.size == 2 { read_escape(mut r, f)? }
+            else if c == '[' { read_set(mut r, f)? }
+            else if c == '.' {
+                skip(mut r)?
+                if f.all { .AnyAtAll } else { .Any }
+            } else if c == '^' {
+                skip(mut r)?
+                .At(if f.lines { .LineStart } else { .Start })
+            } else if c == '$' {
+                skip(mut r)?
+                .At(if f.lines { .LineEnd } else { .End })
+            } else if c == '(' {
+                if read_group(mut r, mut f, top && row.len() == 0)? is .Some(p) { row.push(p) }
+                continue
+            } else if c == '*' || c == '+' || c == '?' || c == '{' {
+                let here = r.at
+                if read_count(mut r)? is .Some(n) {
+                    // Python counts its places here from after the sign.
+                    let width = r.at - here
+                    if row.len() == 0 { fail oops(r, "nothing to repeat", width) }
+                    let last = row[row.len() - 1]
+                    if r.pieces[last.to_u64()] is .One(Step.At(_)) { fail oops(r, "nothing to repeat", width) }
+                    if r.pieces[last.to_u64()] is .Repeat { .. } { fail oops(r, "multiple repeat", width) }
+                    let greed: Greed = if eat(mut r, '?')? { .Lazy } else if eat(mut r, '+')? { .Possessive } else { .Greedy }
+                    row[row.len() - 1] = add_piece(mut r, .Repeat { least: n.0, most: n.1, greed, inner: last })
+                    continue
+                }
+                letter('{', f)
+            } else {
+                skip(mut r)?
+                letter(c, f)
+            }
+        row.push(add_piece(mut r, .One(one)))
+    }
+    add_piece(mut r, .Row(row))
+}
+
+priv fn close(mut r: Reader, start: u64) fails { BadPattern } {
+    if !eat(mut r, ')')? { fail oops(r, "missing ), unterminated subpattern", r.at - start) }
+}
+
+priv fn flag_of(c: u32) -> bool { c == 'i' || c == 'L' || c == 'm' || c == 's' || c == 'x' || c == 'a' || c == 'u' }
+
+priv fn set_flag_of(mut f: Flags, c: u32, on: bool) {
+    match c {
+        'i' => { f.fold = on }
+        'm' => { f.lines = on }
+        's' => { f.all = on }
+        'x' => { f.verbose = on }
+        'a' => { f.ascii = on }
+        'u' => { f.ascii = false }
+        _ => {}
+    }
+}
+
+priv fn wrong_flag(r: Reader, c: u32, else_: str) -> BadPattern {
+    // `c` was already passed.
+    if c < 128 && !is_letter(c) { return oops(r, else_, 1) }
+    if c >= 128 && (!in_ranges(WORD, c) || in_ranges(DIGIT, c)) { return oops(r, else_, 1) }
+    oops(r, "unknown flag", 1)
+}
+
+/// Reads `i-s:` or `i)`. Gives true for flags of the whole pattern.
+priv fn read_flags(mut r: Reader, mut f: Flags, first: u32) -> bool fails { BadPattern } {
+    let c = first
+    let on: Vec<u32> = []
+    let kind: u32 = 0
+    if c != '-' {
+        while true {
+            if c == 'L' { fail oops(r, "bad inline flags: cannot use 'L' flag with a str pattern", 0) }
+            if c == 'a' || c == 'u' {
+                if kind != 0 && kind != c { fail oops(r, "bad inline flags: flags 'a', 'u' and 'L' are incompatible", 0) }
+                kind = c
+            }
+            on.push(c)
+            if r.size == 0 { fail oops(r, "missing -, : or )", 0) }
+            let unit = r.size
+            c = if unit == 1 { plain(r) } else { 0 }
+            skip(mut r)?
+            if c == ')' || c == '-' || c == ':' { break }
+            if unit == 2 { fail oops(r, "missing -, : or )", 2) }
+            if !flag_of(c) { fail wrong_flag(r, c, "missing -, : or )") }
+        }
+    }
+    for x in on { set_flag_of(mut f, x, true) }
+    if c == ')' { return true }
+    if c == '-' {
+        if r.size == 0 { fail oops(r, "missing flag", 0) }
+        let off: Vec<u32> = []
+        let unit = r.size
+        c = if unit == 1 { plain(r) } else { 0 }
+        skip(mut r)?
+        if unit == 2 { fail oops(r, "missing flag", 2) }
+        if !flag_of(c) { fail wrong_flag(r, c, "missing flag") }
+        while true {
+            if c == 'a' || c == 'u' || c == 'L' { fail oops(r, "bad inline flags: cannot turn off flags 'a', 'u' and 'L'", 0) }
+            off.push(c)
+            if r.size == 0 { fail oops(r, "missing :", 0) }
+            unit = r.size
+            c = if unit == 1 { plain(r) } else { 0 }
+            skip(mut r)?
+            if c == ':' { break }
+            if unit == 2 { fail oops(r, "missing :", 2) }
+            if !flag_of(c) { fail wrong_flag(r, c, "missing :") }
+        }
+        for x in off { if on.contains(x) { fail oops(r, "bad inline flags: flag turned on and off", 1) } }
+        for x in off { set_flag_of(mut f, x, false) }
+    }
+    false
+}
+
+/// Reads one `(..)`. Comments and flags give nothing.
+priv fn read_group(mut r: Reader, mut f: Flags, first: bool) -> Option<u32> fails { BadPattern } {
+    let start = r.at
+    skip(mut r)?
+    let inner = f
+    let name = ""
+    let captures = true
+    let atomic = false
+    let scoped = false
+    if eat(mut r, '?')? {
+        if r.size == 0 { fail oops(r, "unexpected end of pattern", 0) }
+        let size = r.size
+        let at = r.at
+        let c = plain(r)
+        skip(mut r)?
+        if c == 'P' {
+            if eat(mut r, '<')? {
+                let n = until(mut r, '>', "group name")?
+                name = spell(r, n.0, n.1)
+                check_name(r, name)?
+            } else if eat(mut r, '=')? {
+                let n = until(mut r, ')', "group name")?
+                let wanted = spell(r, n.0, n.1)
+                check_name(r, wanted)?
+                let back = n.1 - n.0 + 1
+                let .Some(group) = find_name(r, wanted) else { fail oops(r, "unknown group name ${repr(wanted)}", back) }
+                check_group(r, group, back)?
+                check_behind(r, group)?
+                return .Some(add_piece(mut r, .One(.Back { group: group.to_u32(), fold: f.fold, ascii: f.ascii })))
+            } else {
+                if r.size == 0 { fail oops(r, "unexpected end of pattern", 0) }
+                let n = r.size
+                let from = r.at
+                skip(mut r)?
+                fail oops(r, "unknown extension ?P${spell(r, from, from + n)}", n + 2)
+            }
+        } else if c == ':' {
+            captures = false
+        } else if c == '#' {
+            while true {
+                if r.size == 0 { fail oops(r, "missing ), unterminated comment", r.at - start) }
+                if eat(mut r, ')')? { return .None }
+                skip(mut r)?
+            }
+        } else if c == '=' || c == '!' || c == '<' {
+            let ahead = c != '<'
+            let held = r.behind
+            if !ahead {
+                if r.size == 0 { fail oops(r, "unexpected end of pattern", 0) }
+                let n = r.size
+                let from = r.at
+                c = plain(r)
+                skip(mut r)?
+                if c != '=' && c != '!' { fail oops(r, "unknown extension ?<${spell(r, from, from + n)}", n + 2) }
+                if held.is_none() { r.behind = .Some(r.widths.len()) }
+            }
+            let p = read_either(mut r, f, false)?
+            r.behind = held
+            close(mut r, start)?
+            return .Some(add_piece(mut r, .Look { ahead, negated: c == '!', inner: p }))
+        } else if c == '(' {
+            let n = until(mut r, ')', "group name")?
+            let group: u64 = 0
+            let number = true
+            for i in n.0..n.1 {
+                let d = r.text[i]
+                if d < '0' || d > '9' { number = false }
+                else if number { group = std.num.min(group * 10 + (d - '0').to_u64(), 1 << 40) }
+            }
+            let back = n.1 - n.0 + 1
+            if number {
+                if group == 0 { fail oops(r, "bad group number", back) }
+                if group >= 1 << 30 { fail oops(r, "invalid group reference ${spell(r, n.0, n.1)}", back) }
+                r.asked.push((group, r.at - back))
+            } else {
+                let wanted = spell(r, n.0, n.1)
+                check_name(r, wanted)?
+                let .Some(g) = find_name(r, wanted) else { fail oops(r, "unknown group name ${repr(wanted)}", back) }
+                group = g
+            }
+            check_behind(r, group)?
+            let own = f
+            let yes = read_row(mut r, mut own, false)?
+            let no: Option<u32> = .None
+            if eat(mut r, '|')? {
+                no = .Some(read_row(mut r, mut own, false)?)
+                if plain(r) == '|' { fail oops(r, "conditional backref with more than two branches", 0) }
+            }
+            close(mut r, start)?
+            return .Some(add_piece(mut r, .When { group: group.to_u32(), yes, no }))
+        } else if c == '>' {
+            captures = false
+            atomic = true
+        } else if size == 1 && (flag_of(c) || c == '-') {
+            if read_flags(mut r, mut inner, c)? {
+                if !first { fail oops(r, "global flags not at the start of the expression", r.at - start) }
+                f = inner
+                r.flags = inner
+                return .None
+            }
+            captures = false
+            scoped = true
+        } else { fail oops(r, "unknown extension ?${spell(r, at, at + size)}", size + 1) }
+    }
+    let number = r.widths.len()
+    if captures {
+        if name.len() > 0 && find_name(r, name) is .Some(old) {
+            fail oops(r, "redefinition of group name ${repr(name)} as group $number; was group $old", chars_in(name, 0, name.len()) + 1)
+        }
+        r.widths.push(.None)
+        r.names.push(name)
+    }
+    let p = read_either(mut r, inner, false)?
+    close(mut r, start)?
+    if captures {
+        r.widths[number] = .Some(width(r, p))
+        return .Some(add_piece(mut r, .Group { number: number.to_u32(), inner: p }))
+    }
+    if atomic { return .Some(add_piece(mut r, .Atomic(p))) }
+    if scoped { return .Some(add_piece(mut r, .Scoped(p))) }
+    .Some(p)
+}
+
+/// The least and the most characters a piece takes.
+priv fn width(r: Reader, p: u32) -> (u64, u64) {
+    match r.pieces[p.to_u64()] {
+        .One(s) => match s {
+            .Char(_) | .Folded { .. } | .Any | .AnyAtAll | .Set(_) => (1, 1)
+            .Back { group, .. } => r.widths[group.to_u64()] ?? (0, WIDEST)
+            _ => (0, 0)
+        }
+        .Row(list) => {
+            let a: u64 = 0
+            let b: u64 = 0
+            for x in list {
+                let w = width(r, x)
+                a += w.0
+                b += w.1
+            }
+            (std.num.min(a, WIDEST), std.num.min(b, WIDEST))
+        }
+        .Either(list) => {
+            let a = WIDEST
+            let b: u64 = 0
+            for x in list {
+                let w = width(r, x)
+                a = std.num.min(a, w.0)
+                b = std.num.max(b, w.1)
+            }
+            (a, b)
+        }
+        .Group { inner, .. } => width(r, inner)
+        .Scoped(inner) | .Atomic(inner) => width(r, inner)
+        .Repeat { least, most, inner, .. } => {
+            let w = width(r, inner)
+            let high = if w.1 == 0 { 0 } else if most == NO_LIMIT { WIDEST } else { times(w.1, most) }
+            (times(w.0, least), high)
+        }
+        .Look { .. } => (0, 0)
+        .When { yes, no, .. } => {
+            let w = width(r, yes)
+            if no is .Some(x) {
+                let v = width(r, x)
+                (std.num.min(w.0, v.0), std.num.max(w.1, v.1))
+            } else { (0, w.1) }
+        }
+    }
+}
+
+priv fn times(a: u64, n: u32) -> u64 {
+    let m = n.to_u64()
+    if a == 0 || m == 0 { 0 } else if a > WIDEST / m { WIDEST } else { a * m }
+}
+
+priv fn put(mut out: Regex, s: Step) -> u64 {
+    out.steps.push(s)
+    out.steps.len() - 1
+}
+
+priv fn here(out: Regex) -> u32 { out.steps.len().to_u32() }
+
+/// The single step of a piece that always takes one character.
+priv fn single(r: Reader, p: u32) -> Option<Step> {
+    match r.pieces[p.to_u64()] {
+        .One(s) => if s is .Char(_) | .Folded { .. } | .Any | .AnyAtAll | .Set(_) { .Some(s) } else { .None }
+        .Row(list) => if list.len() == 1 { single(r, list[0]) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn write_steps(r: Reader, p: u32, mut out: Regex) fails { BadPattern } {
+    match r.pieces[p.to_u64()] {
+        .One(s) => { let _ = put(mut out, s) }
+        .Row(list) => { for x in list { write_steps(r, x, mut out)? } }
+        .Either(list) => {
+            let ends: Vec<u64> = []
+            for i in 0..list.len() {
+                if i + 1 == list.len() {
+                    write_steps(r, list[i], mut out)?
+                    break
+                }
+                let split = put(mut out, .Never)
+                write_steps(r, list[i], mut out)?
+                ends.push(put(mut out, .Never))
+                out.steps[split] = .Split(here(out))
+            }
+            for e in ends { out.steps[e] = .Jump(here(out)) }
+        }
+        .Group { number, inner } => {
+            let _ = put(mut out, .Save(number * 2))
+            write_steps(r, inner, mut out)?
+            let _ = put(mut out, .Save(number * 2 + 1))
+        }
+        .Scoped(inner) => write_steps(r, inner, mut out)?
+        .Atomic(inner) => {
+            let at = put(mut out, .Never)
+            write_steps(r, inner, mut out)?
+            let _ = put(mut out, .Done)
+            out.steps[at] = .Atomic(here(out))
+        }
+        .Repeat { least, most, greed, inner } => {
+            if single(r, inner) is .Some(s) {
+                let _ = put(mut out, .Many { least, most, greed })
+                let _ = put(mut out, s)
+                return
+            }
+            let around: Option<u64> = if greed is .Possessive { .Some(put(mut out, .Never)) } else { .None }
+            let id = out.loops
+            out.loops += 1
+            let _ = put(mut out, .LoopStart(id))
+            let jump = put(mut out, .Never)
+            let body = here(out)
+            write_steps(r, inner, mut out)?
+            out.steps[jump] = .Jump(here(out))
+            let lazy = greed is .Lazy
+            let _ = put(mut out, .Loop { id, least, most, lazy, body })
+            if lazy {
+                // Reached only when what follows the loop has failed.
+                let over = put(mut out, .Never)
+                let _ = put(mut out, .LoopMore { id, most, body })
+                out.steps[over] = .Jump(here(out))
+            }
+            if around is .Some(at) {
+                let _ = put(mut out, .Done)
+                out.steps[at] = .Atomic(here(out))
+            }
+        }
+        .Look { ahead, negated, inner } => {
+            let behind: u64 = 0
+            if !ahead {
+                let w = width(r, inner)
+                if w.0 != w.1 { fail BadPattern { why: "look-behind requires fixed-width pattern" } }
+                behind = w.0
+            }
+            let at = put(mut out, .Never)
+            write_steps(r, inner, mut out)?
+            let _ = put(mut out, .Done)
+            out.steps[at] = .Look { behind: std.num.min(behind, NO_LIMIT.to_u64()).to_u32(), negated, next: here(out) }
+        }
+        .When { group, yes, no } => {
+            let at = put(mut out, .Never)
+            write_steps(r, yes, mut out)?
+            if no is .Some(x) {
+                let end = put(mut out, .Never)
+                out.steps[at] = .When { group, other: here(out) }
+                write_steps(r, x, mut out)?
+                out.steps[end] = .Jump(here(out))
+            } else { out.steps[at] = .When { group, other: here(out) } }
+        }
+    }
+}
+
+/// Reads a pattern, or says like Python what is wrong with it.
+pub fn Regex.read(text: str) -> Regex fails { BadPattern } {
+    let units: Vec<u32> = []
+    for c in text.chars() { units.push(c.to_u64().to_u32()) }
+    let r = Reader { text: units }
+    look(mut r)?
+    let whole = read_either(mut r, Flags {}, true)?
+    if r.size > 0 { fail oops(r, "unbalanced parenthesis", 0) }
+    for a in r.asked { if a.0 >= r.widths.len() { fail say(r, "invalid group reference ${a.0}", a.1) } }
+    let out = Regex { groups: r.widths.len().to_u32() }
+    write_steps(r, whole, mut out)?
+    let _ = put(mut out, .Done)
+    out.sets = std.mem.replace(mut r.sets, [])
+    if out.steps[0] is .Char(c) { if c < 128 { out.first = .Some(c.to_u8()) } }
+    out.anchored = out.steps[0] is .At(Place.Start)
+    out
+}
+
+/// A place to go back to.
+@derive(Copy)
+priv struct Choice {
+    step: u32
+    at: u64
+    /// How many changes to keep.
+    changes: u64
+    /// For repeats of one character: how far back (greedy) this can go, or how many more (lazy) it may take.
+    rest: u64 = 0
+    kind: u8 = 0
+}
+
+const ONE_LESS: u8 = 1
+const ONE_MORE: u8 = 2
+
+/// Memory for searches, kept between them.
+priv struct Search {
+    choices: Vec<Choice> = []
+    /// Old values of `slots`: which one, and what it held.
+    changes: Vec<(u32, u64)> = []
+    /// Starts and ends of groups, then a count and a last place for each loop.
+    slots: Vec<u64> = []
+}
+
+const UNSET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn change(mut s: Search, slot: u64, value: u64) {
+    let old = s.slots[slot]
+    s.changes.push((slot.to_u32(), old))
+    s.slots[slot] = value
+}
+
+/// The character at `p` and its length in bytes.
+@inline
+priv fn char_at(v: [u8], p: u64) -> (u32, u64) {
+    let c = v[p].to_u32()
+    if c < 0x80 { return (c, 1) }
+    let a = peek(v, p + 1).to_u32() & 0x3F
+    if c < 0xE0 { return (((c & 0x1F) << 6) | a, 2) }
+    let b = peek(v, p + 2).to_u32() & 0x3F
+    if c < 0xF0 { return (((c & 0x0F) << 12) | (a << 6) | b, 3) }
+    (((c & 0x07) << 18) | (a << 12) | (b << 6) | (peek(v, p + 3).to_u32() & 0x3F), 4)
+}
+
+priv fn back_one(v: [u8], p: u64) -> u64 {
+    let q = p - 1
+    while q > 0 && (v[q] & 0xC0) == 0x80 { q -= 1 }
+    q
+}
+
+/// The end of the character at `at` if the one-character step takes it.
+@inline
+priv fn takes(p: Regex, s: Step, v: [u8], at: u64) -> Option<u64> {
+    if at >= v.len { return .None }
+    let c = char_at(v, at)
+    let ok = match s {
+        .Char(x) => c.0 == x
+        .Folded { to, ascii } => fold(c.0, ascii) == to
+        .Any => c.0 != 10
+        .AnyAtAll => true
+        .Set(i) => holds(p.sets[i.to_u64()], c.0)
+        _ => false
+    }
+    if ok { .Some(std.num.min(at + c.1, v.len)) } else { .None }
+}
+
+priv fn stands(k: Place, v: [u8], at: u64) -> bool {
+    match k {
+        .Start => at == 0
+        .LineStart => at == 0 || v[at - 1] == '\n'
+        .End => at == v.len || (at + 1 == v.len && v[at] == '\n')
+        .LineEnd => at == v.len || v[at] == '\n'
+        .VeryEnd => at == v.len
+        .Word | .NoWord | .AsciiWord | .NoAsciiWord => {
+            let ascii = k is .AsciiWord | .NoAsciiWord
+            let before = at > 0 && is_word(char_at(v, back_one(v, at)).0, ascii)
+            let after = at < v.len && is_word(char_at(v, at).0, ascii)
+            (before != after) == (k is .Word | .AsciiWord)
+        }
+    }
+}
+
+priv fn same_text(v: [u8], from: u64, to: u64, at: u64, folded: bool, ascii: bool) -> Option<u64> {
+    let p = from
+    let q = at
+    while p < to {
+        if q >= v.len { return .None }
+        let a = char_at(v, p)
+        let b = char_at(v, q)
+        if a.0 != b.0 && !(folded && fold(a.0, ascii) == fold(b.0, ascii)) { return .None }
+        p += a.1
+        q += b.1
+    }
+    .Some(q)
+}
+
+/// Runs the steps from `first` until `Done` and gives the place reached.
+priv fn run_steps(p: Regex, mut s: Search, v: [u8], first: u64, start: u64) -> Option<u64> {
+    let floor = s.choices.len()
+    let i = first
+    let at = start
+    while true {
+        let ok = true
+        let step = p.steps[i]
+        i += 1
+        match step {
+            .Char(_) | .Folded { .. } | .Any | .AnyAtAll | .Set(_) => {
+                if takes(p, step, v, at) is .Some(q) { at = q } else { ok = false }
+            }
+            .At(k) => { ok = stands(k, v, at) }
+            .Save(n) => change(mut s, n.to_u64(), at)
+            .Jump(to) => { i = to.to_u64() }
+            .Split(other) => s.choices.push(Choice { step: other, at, changes: s.changes.len() })
+            .Many { least, most, greed } => {
+                let one = p.steps[i]
+                i += 1
+                let n: u32 = 0
+                let low = at
+                let limit = if greed is .Lazy { least } else { most }
+                while n < limit {
+                    let .Some(q) = takes(p, one, v, at) else { break }
+                    at = q
+                    n += 1
+                    if n == least { low = at }
+                }
+                if n < least { ok = false }
+                else if greed is .Greedy && at > low {
+                    s.choices.push(Choice { step: i.to_u32(), at, changes: s.changes.len(), rest: low, kind: ONE_LESS })
+                } else if greed is .Lazy && most > least {
+                    s.choices.push(Choice { step: i.to_u32(), at, changes: s.changes.len(), rest: (most - least).to_u64(), kind: ONE_MORE })
+                }
+            }
+            .LoopStart(id) => {
+                let slot = (p.groups * 2 + id * 2).to_u64()
+                change(mut s, slot, 0)
+                change(mut s, slot + 1, UNSET)
+            }
+            .Loop { id, least, most, lazy, body } => {
+                let slot = (p.groups * 2 + id * 2).to_u64()
+                let n = s.slots[slot]
+                if n < least.to_u64() {
+                    change(mut s, slot, n + 1)
+                    i = body.to_u64()
+                } else if lazy {
+                    s.choices.push(Choice { step: (i + 1).to_u32(), at, changes: s.changes.len() })
+                } else if (most == NO_LIMIT || n < most.to_u64()) && s.slots[slot + 1] != at {
+                    s.choices.push(Choice { step: i.to_u32(), at, changes: s.changes.len() })
+                    change(mut s, slot, n + 1)
+                    change(mut s, slot + 1, at)
+                    i = body.to_u64()
+                }
+            }
+            .LoopMore { id, most, body } => {
+                let slot = (p.groups * 2 + id * 2).to_u64()
+                let n = s.slots[slot]
+                if (most != NO_LIMIT && n >= most.to_u64()) || s.slots[slot + 1] == at { ok = false }
+                else {
+                    change(mut s, slot, n + 1)
+                    change(mut s, slot + 1, at)
+                    i = body.to_u64()
+                }
+            }
+            .Back { group, fold, ascii } => {
+                let from = s.slots[(group * 2).to_u64()]
+                let to = s.slots[(group * 2 + 1).to_u64()]
+                if from == UNSET || to == UNSET || to < from { ok = false }
+                else if same_text(v, from, to, at, fold, ascii) is .Some(q) { at = q }
+                else { ok = false }
+            }
+            .Look { behind, negated, next } => {
+                let from = at
+                let n = behind
+                while n > 0 && from > 0 {
+                    from = back_one(v, from)
+                    n -= 1
+                }
+                let kept = s.changes.len()
+                let found = n == 0 && run_steps(p, mut s, v, i, from).is_some()
+                if negated { undo(mut s, kept) }
+                ok = found != negated
+                i = next.to_u64()
+            }
+            .Atomic(next) => {
+                if run_steps(p, mut s, v, i, at) is .Some(q) {
+                    at = q
+                    i = next.to_u64()
+                } else { ok = false }
+            }
+            .When { group, other } => {
+                if s.slots[(group * 2 + 1).to_u64()] == UNSET { i = other.to_u64() }
+            }
+            .Never => { ok = false }
+            .Done => {
+                s.choices.truncate(floor)
+                return .Some(at)
+            }
+        }
+        if ok { continue }
+        // Go back to the last choice.
+        while true {
+            if s.choices.len() == floor { return .None }
+            let c = s.choices[s.choices.len() - 1]
+            s.choices.truncate(s.choices.len() - 1)
+            undo(mut s, c.changes)
+            i = c.step.to_u64()
+            at = c.at
+            if c.kind == ONE_LESS {
+                at = back_one(v, at)
+                if at > c.rest { s.choices.push(Choice { at, ..c }) }
+            } else if c.kind == ONE_MORE {
+                let .Some(q) = takes(p, p.steps[i - 1], v, at) else { continue }
+                at = q
+                if c.rest > 1 { s.choices.push(Choice { at, rest: if c.rest == UNSET { UNSET } else { c.rest - 1 }, ..c }) }
+            }
+            break
+        }
+    }
+    .None
+}
+
+priv fn undo(mut s: Search, keep: u64) {
+    while s.changes.len() > keep {
+        let c = s.changes[s.changes.len() - 1]
+        s.slots[c.0.to_u64()] = c.1
+        s.changes.truncate(s.changes.len() - 1)
+    }
+}
+
+/// Python's `re.search`: the bytes the first match takes.
+pub fn Regex.search(p: Regex, v: [u8]) -> Option<(u64, u64)> {
+    let s = Search {}
+    find(p, v, mut s)
+}
+
+/// The same; the groups stay in `s`.
+priv fn find(p: Regex, v: [u8], mut s: Search) -> Option<(u64, u64)> {
+    s.choices.clear()
+    s.changes.clear()
+    s.slots = Vec.filled((p.groups * 2 + p.loops * 2).to_u64(), UNSET)
+    let start: u64 = 0
+    while start <= v.len {
+        if p.first is .Some(c) {
+            start = std.bytes.find_byte(v, start, v.len, c)
+            if start == v.len { return .None }
+        }
+        if run_steps(p, mut s, v, 0, start) is .Some(end) { return .Some((start, end)) }
+        undo(mut s, 0)
+        if p.anchored || start == v.len { return .None }
+        start += char_at(v, start).1
+    }
+    .None
+}
+
+priv fn found(pattern: str, text: str) -> str {
+    try {
+        let p = Regex.read(pattern)?
+        if p.search(text) is .Some(m) { "${m.0}..${m.1}" } else { "no" }
+    } catch { BadPattern { why } => why }
+}
+
+test "patterns search like Python's re" {
+    assert found("^h", "http") == "0..1"
+    assert found("a|ab", "xab") == "1..2"
+    assert found("(a|ab)(c|bcd)(d*)$", "abcd") == "0..4"
+    assert found("(?i)STRASSE|É", "xé") == "1..3"
+    assert found(r"\bfoo\b", "a foo.") == "2..5"
+    assert found(r"(?<=a)b(?!c)", "abcab") == "4..5"
+    assert found(r"(\w+) \1", "the the") == "0..7"
+    assert found("(?:a|b)*?c", "ababc") == "0..5"
+    assert found("a++a", "aaa") == "no"
+    assert found("(a)?(?(1)b|c)", "ab") == "0..2"
+    assert found("(?:a*)*b", "aaaaaaaa") == "no"
+    assert found("%$", "50%\n") == "2..3"
+    assert found("a{2,3}?", "aaaa") == "0..2"
+    assert found("[^a-c]", "abcd") == "3..4"
+}
+
+test "bad patterns are refused in Python's words" {
+    assert found("[a", "") == "unterminated character set at position 0"
+    assert found("(a", "") == "missing ), unterminated subpattern at position 0"
+    assert found("a)", "") == "unbalanced parenthesis at position 1"
+    assert found("*a", "") == "nothing to repeat at position 0"
+    assert found("a**", "") == "multiple repeat at position 2"
+    assert found(r"\q", "") == r"bad escape \q at position 0"
+    assert found("(?<=a+)b", "") == "look-behind requires fixed-width pattern"
+}

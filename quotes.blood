@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Follows yamllint's quoted-strings rule, Copyright (C) 2018 ClearScore, and yamllint's authors.
+
+/// The quoted-strings rule.
+namespace yamllint
+
+priv fn quote_fits(mut r: Run, o: Settings, style: u8) -> bool {
+    match o.quotes {
+        .Any => true
+        .Single => style == '\''
+        .Double => style == '"'
+        .Consistent => {
+            if style == 0 { return false }
+            if r.quote == 0 { r.quote = style }
+            r.quote == style
+        }
+    }
+}
+
+priv fn check_quotes(mut r: Run, o: Settings, in_: Input, src: [u8], i: u64) {
+    let t = in_.tokens[i]
+    match t.kind {
+        .FlowMapStart | .FlowSeqStart => { r.flow_depth += 1 }
+        .FlowMapEnd | .FlowSeqEnd => { r.flow_depth -= 1 }
+        _ => {}
+    }
+    let prev = kind_before(in_, i)
+    if !(t.kind is .Scalar) || !(prev is .BlockEntry | .FlowEntry | .FlowSeqStart | .Tag | .Value | .Key) { return }
+    if prev is .Key && !o.quoted_keys { return }
+    if prev is .Tag {
+        let g = in_.tokens[i - 1]
+        if src[g.a..g.b].eq(b"!!") { return }
+    }
+    if t.style == '|' || t.style == '>' { return }
+    let v = text_of(in_, src, i)
+    let is_text = resolve(v) is .Text
+    if t.style == 0 && !is_text { return }
+
+    let node = if prev is .Key { "key" } else { "value" }
+    let quotes = match o.quotes { .Any => "any", .Single => "single", .Double => "double", .Consistent => "consistent" }
+    // Quotes of the other kind are fine around text that holds quotes.
+    let holds = o.quoted_quotes && ((t.style == '\'' && one_of('"', v)) || (t.style == '"' && one_of('\'', v)))
+    let wrong = "string $node is not quoted with $quotes quotes"
+    let text = match o.quotes_need {
+        .Always => { if t.style != 0 && (quote_fits(mut r, o, t.style) || holds) { return }; wrong }
+        .Unclear => { return }
+        .Never | .WhenNeeded => {
+            if t.style == 0 {
+                if !any_match(mut r, o.quotes_required, v) { return }
+                "string $node is not quoted"
+            } else if o.quotes_need is .WhenNeeded && is_text && v.len > 0 && !needs_quotes(t, src, v, r.flow_depth > 0) {
+                let required = any_match(mut r, o.quotes_required, v)
+                if any_match(mut r, o.quotes_allowed, v) || required { return }
+                "string $node is redundantly quoted with $quotes quotes"
+            } else {
+                if quote_fits(mut r, o, t.style) || holds { return }
+                wrong
+            }
+        }
+    }
+    report_at(mut r, t, text)
+}
+
+/// Whether an expression finds something. The first wrong one before that ends the run.
+priv fn any_match(mut r: Run, list: Vec<Matcher>, v: [u8]) -> bool {
+    for m in list {
+        match m {
+            .Ready(e) => { if e.search(v).is_some() { return true } }
+            .Wrong(why) => {
+                if r.crash.is_none() { r.crash = .Some(why.clone()) }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the text would read differently without its quotes.
+priv fn needs_quotes(t: Token, src: [u8], v: [u8], in_flow: bool) -> bool {
+    if in_flow { for c in v { if one_of(c, b",[]{}") { return true } } }
+    if t.style == '"' {
+        if find_unprintable(v).is_some() { return true }
+        if t.start.line != t.end.line {
+            let i = t.start.ptr + 1
+            while i + 1 < t.end.ptr - 1 {
+                if src[i] == '\\' && (src[i + 1] == '\n' || (src[i + 1] == '\r' && i + 2 < t.end.ptr - 1 && src[i + 2] == '\n')) { return true }
+                i += 1
+            }
+        }
+    }
+    let probe = std.bytes.Bytes.with_capacity(v.len + 5)
+    probe.push_bytes(b"key: ")
+    probe.push_bytes(v)
+    // stream, mapping, key, "key", value, then the text and the end of the mapping
+    let s = scan(probe.view_of(), 7)
+    if s.tokens.len() < 7 { return true }
+    let a = s.tokens[5]
+    !(a.kind is .Scalar && a.style == 0 && s.tokens[6].kind is .BlockEnd && value_of(a, probe.view_of(), s.extra.view_of()).eq(v))
+}

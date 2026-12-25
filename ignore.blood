@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// File patterns in the style of `.gitignore`.
+namespace yamllint
+
+pub struct Pattern {
+    priv negated: bool
+    priv regex: Regex
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+/// An error that ends yamllint with a traceback: the last line of it.
+pub struct Crash { pub why: str }
+
+/// Reads one pattern per line; comments, empty lines and open brackets give none.
+pub fn patterns(lines: Vec<str>) -> Vec<Pattern> fails { Crash } {
+    let out: Vec<Pattern> = []
+    for line in lines { if pattern(line)? is .Some(p) { out.push(p) } }
+    out
+}
+
+/// Without the white space at its end.
+priv fn trim_end(text: str) -> str {
+    let v: [u8] = text
+    let end = v.len
+    while end > 0 {
+        let p = back_one(v, end)
+        if !is_white(char_at(v, p).0, false) { break }
+        end = p
+    }
+    text[..end].clone()
+}
+
+/// A Python expression that takes the paths the line asks for. The group `d` is set when it takes a folder.
+priv fn pattern(line: str) -> Option<Pattern> fails { Crash } {
+    let text = if line.ends_with("\\ ") { line.clone() } else { trim_end(line) }
+    if text.len() == 0 || text.starts_with("#") || text == "/" { return .None }
+    let negated = text.starts_with("!")
+    if negated { text = text[1..].clone() }
+    let segments = text.split("/")
+    let last = segments.len() - 1
+    let folder = segments[last].len() == 0
+    if segments[0].len() == 0 { let _ = segments.remove(0) ?? "" }
+    else if (last == 0 || (last == 1 && folder)) && segments[0] != "**" { segments.insert(0, "**") ?? () }
+    if segments.len() == 0 { fail Crash { why: "pathspec.patterns.gitignore.base.GitIgnorePatternError: Invalid git pattern: ${repr(line)}" } }
+    last = segments.len() - 1
+    if segments[last].len() == 0 { segments[last] = "**" }
+    let kept: Vec<str> = []
+    for s in segments { if !(s == "**" && kept.len() > 0 && kept[kept.len() - 1] == "**") { kept.push(s.clone()) } }
+    let regex = if kept.len() == 1 && kept[0] == "**" { if folder { "(?P<d>/)" } else { "." } }
+        else if kept.len() == 2 && kept[0] == "**" && kept[1] == "*" { "." }
+        else if kept.len() == 3 && kept[0] == "**" && kept[1] == "*" && kept[2] == "**" { if folder { "(?P<d>/)" } else { "/" } }
+        else {
+            let whole = segment_regex(kept, folder, line)?
+            let .Some(r) = whole else { return .None }
+            r
+        }
+    let read = try { Regex.read(regex)? } catch { BadPattern { why } => fail Crash { why: "re.PatternError: $why" } }
+    .Some(Pattern { negated, regex: read })
+}
+
+priv fn segment_regex(segments: Vec<str>, folder: bool, line: str) -> Option<str> fails { Crash } {
+    let out = std.bytes.Bytes.new()
+    let slash = false
+    let end = segments.len() - 1
+    for i in 0..segments.len() {
+        let s = segments[i]
+        if s == "**" {
+            if i == 0 { out.push_str("^(?:.+/)?") }
+            else if i < end {
+                out.push_str("(?:/.+)?")
+                slash = true
+            } else { out.push_str(if folder { "(?P<d>/)" } else { "/" }) }
+            continue
+        }
+        if i == 0 { out.push_byte('^') }
+        if slash { out.push_byte('/') }
+        if s == "*" { out.push_str("[^/]+") }
+        else {
+            if s.ends_with("\\") && escapes_end(s) {
+                fail Crash { why: "pathspec.patterns.gitignore.base.GitIgnorePatternError: Invalid git pattern: ${repr(line)}" }
+            }
+            if !glob_regex(s, mut out) { return .None }
+        }
+        if i == end { out.push_str("(?:(?P<d>/)|$)") }
+        slash = true
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Whether a backslash with nothing after it ends the segment. Brackets before it do not count, except open ones.
+priv fn escapes_end(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len {
+        if s[i] == '\\' {
+            if i + 1 == s.len { return true }
+            i += 2
+        } else if s[i] == '[' {
+            i = class_end(s, i)
+            if i == 0 { return false }
+        } else { i += 1 }
+    }
+    false
+}
+
+/// Just past the `]` of the class at `i`, or 0.
+priv fn class_end(s: [u8], i: u64) -> u64 {
+    let j = i + 1
+    if peek(s, j) == '!' || peek(s, j) == '^' { j += 1 }
+    if peek(s, j) == ']' { j += 1 }
+    while j < s.len && s[j] != ']' { j += 1 }
+    if j < s.len { j + 1 } else { 0 }
+}
+
+/// Adds the expression for one part of a path; false when a bracket stays open.
+priv fn glob_regex(s: [u8], mut out: std.bytes.Bytes) -> bool {
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c == '*' { out.push_str("[^/]*") }
+        else if c == '?' { out.push_str("[^/]") }
+        else if c == '[' {
+            let end = class_end(s, i - 1)
+            if end == 0 { return false }
+            out.push_byte('[')
+            if s[i] == '!' || s[i] == '^' {
+                out.push_byte('^')
+                i += 1
+            }
+            for x in s[i..end] {
+                if x == '\\' { out.push_byte(x) }
+                out.push_byte(x)
+            }
+            i = end
+        } else {
+            if c == '\\' {
+                c = s[i]
+                i += 1
+            }
+            // As `re.escape` does.
+            if one_of(c, b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c") { out.push_byte('\\') }
+            out.push_byte(c)
+        }
+    }
+    true
+}
+
+/// Whether the last deciding pattern takes `path`. A pattern for the file itself counts more than one for a folder.
+pub fn is_matched(list: Vec<Pattern>, path: str) -> bool {
+    if list.len() == 0 { return false }
+    let v: [u8] = path
+    let name = if path.starts_with("/") { v[1..] } else if path.starts_with("./") { v[2..] } else { v }
+    let s = Search {}
+    let folder: Option<bool> = .None
+    for back in 0..list.len() {
+        let p = list[list.len() - 1 - back]
+        if find(p.regex, name, mut s).is_none() { continue }
+        if p.regex.groups == 1 || s.slots[3] == UNSET { return !p.negated }
+        if folder.is_none() { folder = .Some(!p.negated) }
+    }
+    folder ?? false
+}
+
+priv fn char_len(s: [u8], i: u64) -> u64 {
+    let n: u64 = 1
+    while (peek(s, i + n) & 0xC0) == 0x80 { n += 1 }
+    n
+}
+
+priv fn matches(lines: Vec<str>, path: str) -> bool { is_matched(patterns(lines) ?? [], path) }
+
+test "ignore patterns" {
+    assert matches(["*.yaml"], "a/b.yaml")
+    assert matches(["*.yaml"], "./b.yaml")
+    assert !matches(["*.yaml"], "b.yml")
+    assert matches(["dir/"], "x/dir/b.yml")
+    assert !matches(["dir/"], "x/dir")
+    assert !matches(["/dir"], "x/dir/b.yml")
+    assert matches(["a/**/z"], "a/b/c/z")
+    assert matches(["a/**/z"], "a/z")
+    assert matches(["a/**"], "a/z")
+    assert !matches(["*.y*ml", "!keep.yml"], "a/keep.yml")
+    assert matches(["f[0-9]?.yml"], "f1é.yml")
+    assert !matches(["f[!0-9].yml"], "f1.yml")
+    assert !matches(["# *", "", "f[1"], "f[1")
+    // A pattern for a file wins over a later one for its folder.
+    assert !matches(["!a.yml", "dir/"], "dir/a.yml")
+}
