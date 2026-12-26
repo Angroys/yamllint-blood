@@ -1,10 +1,8 @@
-# yamllint-blood
+# yamllint-blood: a yamllint alternative in Blood for linting YAML files
 
-A linter for YAML files, written in [Blood](https://github.com/anomalyco/blood). It reads the same
-configuration as [yamllint](https://github.com/adrienverge/yamllint) 1.38.0 and prints the same reports,
-much faster. This is an independent port, not the yamllint project.
+yamllint-blood is an independent port of [yamllint](https://github.com/adrienverge/yamllint) 1.38.0 written in [Blood](https://github.com/anomalyco/blood) for linting YAML files from the command line. It reads the same configuration files and inline disable comments as yamllint and prints the same reports for all 23 rules, for users who want faster YAML linting without a Python runtime. This is an independent port, not the yamllint project. Blood is pre-alpha, and so is this tool.
 
-Blood is pre-alpha, and so is this tool.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -97,6 +95,20 @@ yamllint 1.38.0 ran on Python 3.15.
 | One 1.9 MB file | 7.6 to 8.1 s CPU, 110 to 133 MB | 0.07 s CPU, 85 MB |
 | One 0.3 MB file, nearly all rules on | 1.7 to 1.9 s CPU, 42 MB | 0.02 s CPU, 19 MB |
 | 4000 keys sorted by the en_US locale | 1.2 to 1.3 s CPU, 30 MB | 0.55 s CPU, 5 MB |
+
+## Questions
+
+### Can yamllint-blood replace yamllint?
+
+For command-line linting on macOS with Apple silicon, it implements all 23 rules and passed 417 of 418 tests from yamllint's suite. However, Blood is pre-alpha and so is this tool, it cannot be imported as a Python library (`import yamllint`), it has only been run on macOS Apple silicon, and features like `\N{name}`, `xn--` in `idna`, `~user` paths, and config numbers above 64 bits are not supported.
+
+### How fast is yamllint-blood compared to yamllint?
+
+In approximate CPU time benchmarks measured by this project on an Apple silicon Mac against yamllint 1.38.0 on Python 3.15, linting 246 files took 0.01 s CPU and 3 MB versus 0.84 to 0.93 s CPU and 25 MB. On one 1.9 MB file, this project measured 0.07 s CPU and 85 MB versus 7.6 to 8.1 s CPU and 110 to 133 MB.
+
+### Does yamllint-blood work with existing yamllint configuration files?
+
+Yes, it reads `.yamllint`, `.yamllint.yaml`, `.yamllint.yml`, `$YAMLLINT_CONFIG_FILE`, and `~/.config/yamllint/config`, and supports the `default` and `relaxed` presets, `extends`, `ignore`, `ignore-from-file`, and inline `# yamllint` disable comments. One limit is that `~user` at the start of `YAMLLINT_CONFIG_FILE` is not resolved, though `~` alone is resolved from `$HOME`.
 
 ## Licence
 
